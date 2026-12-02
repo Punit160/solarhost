@@ -296,7 +296,6 @@ async function rebuildDemoDay(pool, plantId, date) {
 }
 
 export async function ensurePortalDetails(pool) {
-  await alignReadingsToToday(pool);
   const PLANT_COLUMNS = [
     ["location", "VARCHAR(200) NULL"],
     ["ca_number", "VARCHAR(40) NULL"],

@@ -1,0 +1,221 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model alerts {
+  id          Int             @id @default(autoincrement())
+  plant_id    Int
+  device_id   Int?
+  title       String          @db.VarChar(180)
+  description String          @db.VarChar(500)
+  severity    alerts_severity
+  status      alerts_status   @default(open)
+  opened_at   DateTime        @db.DateTime(0)
+  closed_at   DateTime?       @db.DateTime(0)
+  created_by  Int?
+  devices     devices?        @relation(fields: [device_id], references: [id], onUpdate: NoAction, map: "fk_alerts_device")
+  plants      plants          @relation(fields: [plant_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_alerts_plant")
+
+  @@index([device_id], map: "fk_alerts_device")
+  @@index([plant_id], map: "idx_alerts_plant")
+  @@index([status], map: "idx_alerts_status")
+}
+
+model device_channels {
+  id           Int                  @id @default(autoincrement())
+  device_id    Int
+  kind         device_channels_kind
+  label        String               @db.VarChar(20)
+  voltage_v    Decimal              @default(0.00) @db.Decimal(8, 2)
+  current_a    Decimal              @default(0.00) @db.Decimal(8, 2)
+  power_kw     Decimal              @default(0.00) @db.Decimal(10, 2)
+  frequency_hz Decimal?             @db.Decimal(6, 2)
+  devices      devices              @relation(fields: [device_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_channels_device")
+
+  @@unique([device_id, kind, label], map: "uniq_channel")
+}
+
+model devices {
+  id               Int               @id @default(autoincrement())
+  plant_id         Int
+  device_code      String            @unique(map: "device_code") @db.VarChar(40)
+  serial_no        String            @db.VarChar(40)
+  model            String            @db.VarChar(80)
+  capacity_kw      Decimal           @db.Decimal(10, 2)
+  status           devices_status    @default(online)
+  active_kw        Decimal           @default(0.00) @db.Decimal(10, 2)
+  temp_c           Decimal           @default(0.0) @db.Decimal(5, 1)
+  mppt_count       Int               @default(2)
+  created_at       DateTime?         @default(now()) @db.Timestamp(0)
+  phase_system     String?           @db.VarChar(30)
+  grid_standard    String?           @db.VarChar(40)
+  input_mode       String?           @db.VarChar(80)
+  datalogger_sn    String?           @db.VarChar(40)
+  sim_number       String?           @db.VarChar(40)
+  dsp2_version     String?           @db.VarChar(20)
+  dsp_version      String?           @db.VarChar(20)
+  arm_version      String?           @db.VarChar(20)
+  firmware_version String?           @db.VarChar(40)
+  upgrade_flag     String?           @db.VarChar(10)
+  comm_label       String?           @db.VarChar(60)
+  frequency_hz     Decimal?          @db.Decimal(6, 2)
+  power_factor     Decimal?          @db.Decimal(4, 2)
+  dc_kw            Decimal?          @db.Decimal(10, 2)
+  alerts           alerts[]
+  device_channels  device_channels[]
+  plants           plants            @relation(fields: [plant_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_devices_plant")
+  telemetry        telemetry[]
+
+  @@index([plant_id], map: "idx_devices_plant")
+}
+
+model maintenance_logs {
+  id         Int                     @id @default(autoincrement())
+  plant_id   Int
+  from_date  DateTime                @db.Date
+  to_date    DateTime                @db.Date
+  reason     maintenance_logs_reason
+  note       String?                 @db.VarChar(500)
+  logged_by  Int?
+  created_at DateTime?               @default(now()) @db.Timestamp(0)
+  plants     plants                  @relation(fields: [plant_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_maint_plant")
+
+  @@index([plant_id], map: "fk_maint_plant")
+}
+
+model plants {
+  id                Int                      @id @default(autoincrement())
+  name              String                   @db.VarChar(180)
+  ucid              String                   @unique(map: "ucid") @db.VarChar(40)
+  district          String                   @db.VarChar(80)
+  capacity_kw       Decimal                  @db.Decimal(10, 2)
+  status            plants_status            @default(online)
+  commissioned_on   DateTime?                @db.Date
+  inverter_count    Int                      @default(1)
+  maintenance_state plants_maintenance_state @default(none)
+  maintenance_note  String?                  @db.VarChar(500)
+  maintenance_from  DateTime?                @db.Date
+  maintenance_until DateTime?                @db.Date
+  created_at        DateTime?                @default(now()) @db.Timestamp(0)
+  location          String?                  @db.VarChar(200)
+  ca_number         String?                  @db.VarChar(40)
+  phase_label       String?                  @db.VarChar(80)
+  panels_count      String?                  @db.VarChar(20)
+  panel_watt        String?                  @db.VarChar(20)
+  mppt_layout       String?                  @db.VarChar(400)
+  string_count      String?                  @db.VarChar(40)
+  panels_per_string String?                  @db.VarChar(20)
+  max_dc_voltage    String?                  @db.VarChar(20)
+  inverter_layout   String?                  @db.VarChar(400)
+  output_config     String?                  @db.VarChar(40)
+  state_name        String?                  @db.VarChar(40)
+  sheet_today_kwh   Decimal?                 @db.Decimal(12, 2)
+  sheet_total_text  String?                  @db.VarChar(40)
+  sheet_alerts      Int?
+  sheet_updated     String?                  @db.VarChar(40)
+  source_kind       String?                  @db.VarChar(20)
+  alerts            alerts[]
+  devices           devices[]
+  maintenance_logs  maintenance_logs[]
+  readings          readings[]
+
+  @@index([district], map: "idx_plants_district")
+  @@index([status], map: "idx_plants_status")
+}
+
+model readings {
+  id           Int      @id @default(autoincrement())
+  plant_id     Int
+  reading_date DateTime @db.Date
+  hour         Int      @db.TinyInt
+  power_kw     Decimal  @db.Decimal(10, 2)
+  energy_kwh   Decimal  @db.Decimal(10, 2)
+  plants       plants   @relation(fields: [plant_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_readings_plant")
+
+  @@unique([plant_id, reading_date, hour], map: "uniq_reading")
+}
+
+model telemetry {
+  id           Int      @id @default(autoincrement())
+  device_id    Int
+  logged_at    DateTime @db.DateTime(0)
+  power_kw     Decimal  @db.Decimal(10, 2)
+  energy_kwh   Decimal  @db.Decimal(12, 2)
+  dc_kw        Decimal  @db.Decimal(10, 2)
+  r_v          Decimal  @db.Decimal(8, 2)
+  s_v          Decimal  @db.Decimal(8, 2)
+  t_v          Decimal  @db.Decimal(8, 2)
+  r_a          Decimal  @db.Decimal(8, 2)
+  s_a          Decimal  @db.Decimal(8, 2)
+  t_a          Decimal  @db.Decimal(8, 2)
+  frequency_hz Decimal  @db.Decimal(6, 2)
+  temp_c       Decimal  @db.Decimal(5, 1)
+  status_label String   @db.VarChar(60)
+  channels     Json?
+  devices      devices  @relation(fields: [device_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_tel_device")
+
+  @@index([device_id, logged_at], map: "idx_tel_device_time")
+}
+
+model users {
+  id            Int        @id @default(autoincrement())
+  username      String     @unique(map: "username") @db.VarChar(60)
+  password_hash String     @db.VarChar(255)
+  full_name     String     @db.VarChar(120)
+  role          users_role
+  district      String?    @db.VarChar(80)
+  created_at    DateTime?  @default(now()) @db.Timestamp(0)
+}
+
+enum device_channels_kind {
+  pv
+  phase
+}
+
+enum maintenance_logs_reason {
+  scheduled_maintenance
+  inverter_replacement
+  grid_shutdown
+  site_issue
+  weather
+  other
+}
+
+enum users_role {
+  admin
+  bredaadmin
+  district
+}
+
+enum alerts_severity {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+}
+
+enum plants_status {
+  online
+  offline
+}
+
+enum alerts_status {
+  open
+  closed
+}
+
+enum devices_status {
+  online
+  offline
+}
+
+enum plants_maintenance_state {
+  none
+  scheduled
+  active
+}

@@ -28,7 +28,7 @@ app.use(cors({
     return callback(null, false);
   },
 }));
-app.use(express.json({ limit: "12mb" }));
+app.use(express.json({ limit: "80mb" }));
 
 const wrap = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 
@@ -1480,6 +1480,22 @@ function importFileName(req) {
   return name.slice(0, 180) || "workbook.xlsx";
 }
 
+const IMPORT_ROW_LIMIT = 15000;
+
+function capImportRows(rows) {
+  if (!Array.isArray(rows) || rows.length <= IMPORT_ROW_LIMIT) return { rows, notice: "" };
+  const extra = rows.length - IMPORT_ROW_LIMIT;
+  return {
+    rows: rows.slice(0, IMPORT_ROW_LIMIT),
+    notice: `Saved the first ${IMPORT_ROW_LIMIT.toLocaleString("en-IN")} rows. ${extra.toLocaleString("en-IN")} more ${extra === 1 ? "row is" : "rows are"} still in the file. Upload the rest in another file.`,
+  };
+}
+
+function withImportNotice(message, notice) {
+  if (!notice) return message;
+  return message ? `${message} ${notice}` : notice;
+}
+
 async function saveImportLog(pool, row) {
   await pool.query(
     `INSERT INTO import_logs (user_id, kind, file_name, status, uploaded, failed, message, errors)
@@ -1506,16 +1522,20 @@ async function replyImport(res, pool, req, { kind, uploaded, failed, message, er
         ? `Uploaded ${uploaded}. ${failed} failed.`
         : (errors[0]?.message || "Nothing was uploaded")
   );
-  await saveImportLog(pool, {
-    userId: req.user?.id,
-    kind,
-    fileName: importFileName(req),
-    status,
-    uploaded,
-    failed,
-    message: summary,
-    errors,
-  });
+  try {
+    await saveImportLog(pool, {
+      userId: req.user?.id,
+      kind,
+      fileName: importFileName(req),
+      status,
+      uploaded,
+      failed,
+      message: summary,
+      errors,
+    });
+  } catch (error) {
+    console.error("Import log failed", error);
+  }
   return res.status(status === "failed" ? statusCode : 200).json({
     kind,
     uploaded,
@@ -1584,15 +1604,9 @@ app.post("/api/import/plants", requireAuth, requireAdmin, wrap(async (req, res) 
       errors: [{ line: null, message: "The file has no data rows. Fill the sheet below the header and upload it again." }],
     });
   }
-  if (rows.length > 5000) {
-    return replyImport(res, poolForReject, req, {
-      kind: "sites",
-      uploaded: 0,
-      failed: rows.length,
-      message: "Import up to 5000 rows at a time",
-      errors: [{ line: null, message: `This file has ${rows.length} rows. Split it into files of 5000 rows or fewer.` }],
-    });
-  }
+  const cappedSites = capImportRows(rows);
+  rows = cappedSites.rows;
+  const siteNotice = cappedSites.notice;
 
   if (rows[0]?.dashboard) {
     const pool = await getPool();
@@ -1634,12 +1648,17 @@ app.post("/api/import/plants", requireAuth, requireAdmin, wrap(async (req, res) 
         created += 1;
       }
     }
+    const uploaded = created + updated;
     return replyImport(res, pool, req, {
       kind: "sites",
-      uploaded: created + updated,
+      uploaded,
       failed: errors.length,
+      message: withImportNotice(
+        errors.length ? `Uploaded ${uploaded}. ${errors.length} failed.` : `Uploaded ${uploaded}`,
+        siteNotice,
+      ),
       errors,
-      extra: { created, updated },
+      extra: { created, updated, notice: siteNotice },
     });
   }
 
@@ -1728,12 +1747,17 @@ app.post("/api/import/plants", requireAuth, requireAdmin, wrap(async (req, res) 
     }
   }
 
+  const uploaded = created + updated;
   return replyImport(res, pool, req, {
     kind: "sites",
-    uploaded: created + updated,
+    uploaded,
     failed: errors.length,
+    message: withImportNotice(
+      errors.length ? `Uploaded ${uploaded}. ${errors.length} failed.` : `Uploaded ${uploaded}`,
+      siteNotice,
+    ),
     errors,
-    extra: { created, updated },
+    extra: { created, updated, notice: siteNotice },
   });
 }));
 
@@ -1825,6 +1849,243 @@ function parseDayWorkbook(buffer) {
     throw new Error("The workbook has no time rows.");
   }
   return { name, date, ucid, district, capacity, samples };
+}
+
+function readingRowsForDay(plantId, date, samples) {
+  const ordered = [...samples].sort((left, right) => left.at.localeCompare(right.at));
+  const hours = new Map();
+  let previous = 0;
+  for (const sample of ordered) {
+    const hour = Number(String(sample.at).slice(11, 13));
+    const bucket = hours.get(hour) || { power: 0, count: 0, energy: 0 };
+    bucket.power += Number(sample.power);
+    bucket.count += 1;
+    const energy = Number(sample.energy);
+    bucket.energy += Math.max(0, roundTo(energy - previous, 2));
+    previous = energy;
+    hours.set(hour, bucket);
+  }
+  return [...hours.entries()].map(([hour, bucket]) => [
+    plantId,
+    date,
+    hour,
+    roundTo(bucket.power / bucket.count, 2),
+    roundTo(bucket.energy, 2),
+  ]);
+}
+
+async function importSiteGeneration(connection, days) {
+  const errors = [];
+  const extra = [];
+  let failed = 0;
+  let missing = 0;
+  let incomplete = 0;
+  let blocked = 0;
+  let other = 0;
+  const pushError = (line, message, kind = "other") => {
+    failed += 1;
+    if (kind === "missing") missing += 1;
+    else if (kind === "incomplete") incomplete += 1;
+    else if (kind === "blocked") blocked += 1;
+    else other += 1;
+    const bucket = kind === "incomplete" ? extra : errors;
+    if (bucket.length < 40) bucket.push({ line, message });
+  };
+  const pending = [];
+  for (const day of days) {
+    if (!day.ucid || !day.date || !day.samples?.length) {
+      pushError(day.line, `Row ${day.line} needs a USC number, a date, and generation in the time columns`, "incomplete");
+      continue;
+    }
+    pending.push(day);
+  }
+
+  const plantsByUcid = new Map();
+  const ucids = [...new Set(pending.map((day) => day.ucid))];
+  for (let index = 0; index < ucids.length; index += 400) {
+    const [rows] = await connection.query(
+      "SELECT id, name, capacity_kw, ucid FROM plants WHERE ucid IN (?)",
+      [ucids.slice(index, index + 400)],
+    );
+    for (const row of rows) plantsByUcid.set(String(row.ucid), row);
+  }
+
+  const wanted = new Map();
+  for (const day of pending) {
+    const plant = plantsByUcid.get(String(day.ucid));
+    if (!plant) {
+      pushError(day.line, `Row ${day.line}: USC ${day.ucid} is not in the portal yet`, "missing");
+      continue;
+    }
+    let group = wanted.get(plant.id);
+    if (!group) {
+      group = { plant, days: new Map() };
+      wanted.set(plant.id, group);
+    }
+    group.days.set(day.date, day);
+  }
+
+  const plantIdList = [...wanted.keys()];
+  const devicesByPlant = new Map();
+  for (let index = 0; index < plantIdList.length; index += 400) {
+    const [rows] = await connection.query(
+      "SELECT id, plant_id, datalogger_sn FROM devices WHERE plant_id IN (?) ORDER BY id",
+      [plantIdList.slice(index, index + 400)],
+    );
+    for (const row of rows) {
+      const list = devicesByPlant.get(row.plant_id) || [];
+      list.push(row);
+      devicesByPlant.set(row.plant_id, list);
+    }
+  }
+
+  const ready = [];
+  for (const group of wanted.values()) {
+    const devices = devicesByPlant.get(group.plant.id) || [];
+    const real = devices.filter((device) => !String(device.datalogger_sn || "").toUpperCase().startsWith("DL"));
+    if (real.length > 1) {
+      for (const day of group.days.values()) {
+        pushError(day.line, `Row ${day.line}: USC ${day.ucid} already has inverter generation. Import that date on the inverter workbook.`, "blocked");
+      }
+      continue;
+    }
+    if (devices.length) {
+      ready.push({
+        ...group,
+        deviceId: devices[0].id,
+        deviceIds: devices.map((device) => device.id),
+      });
+      continue;
+    }
+    const ucid = String(group.plant.ucid);
+    const code = `D${ucid}`.slice(0, 40);
+    try {
+      const [inserted] = await connection.query(
+        `INSERT INTO devices
+          (plant_id, device_code, serial_no, model, capacity_kw, status, active_kw, temp_c, mppt_count, datalogger_sn)
+         VALUES (?, ?, ?, 'SGTU-153', ?, 'online', 0, 0, 1, ?)`,
+        [group.plant.id, code, code, group.plant.capacity_kw, `DL${ucid}`.slice(0, 40)],
+      );
+      ready.push({ ...group, deviceId: inserted.insertId, deviceIds: [inserted.insertId] });
+    } catch (error) {
+      for (const day of group.days.values()) {
+        pushError(day.line, `Row ${day.line}: USC ${ucid} could not be saved. ${error.message}`, "other");
+      }
+    }
+  }
+
+  let saved = 0;
+  let sampleCount = 0;
+  let energyKwh = 0;
+  const names = new Set();
+  const savedPlantIds = new Set();
+  const dates = new Set();
+  for (let index = 0; index < ready.length; index += 40) {
+    const chunk = ready.slice(index, index + 40);
+    await connection.beginTransaction();
+    try {
+      const telemetry = [];
+      const readings = [];
+      const latest = new Map();
+      for (const group of chunk) {
+        const dayList = [...group.days.values()].sort((left, right) => left.date.localeCompare(right.date));
+        const dayDates = dayList.map((day) => day.date);
+        await connection.query(
+          `DELETE FROM telemetry
+           WHERE device_id IN (?)
+             AND logged_at >= ? AND logged_at < DATE_ADD(?, INTERVAL 1 DAY)
+             AND DATE(logged_at) IN (?)`,
+          [group.deviceIds, `${dayDates[0]} 00:00:00`, dayDates[dayDates.length - 1], dayDates],
+        );
+        await connection.query(
+          "DELETE FROM readings WHERE plant_id = ? AND reading_date IN (?)",
+          [group.plant.id, dayDates],
+        );
+        for (const day of dayList) {
+          for (const sample of day.samples) {
+            telemetry.push([
+              group.deviceId,
+              sample.at,
+              sample.power,
+              sample.energy,
+              0, 0, 0, 0, 0, 0, 0, 0, 0,
+              sample.power > 0.05 ? "Generating" : "Standby",
+              "[]",
+            ]);
+            const current = latest.get(group.deviceId);
+            if (!current || sample.at > current.at) latest.set(group.deviceId, sample);
+          }
+          readings.push(...readingRowsForDay(group.plant.id, day.date, day.samples));
+        }
+      }
+      for (let row = 0; row < telemetry.length; row += 1500) {
+        const batch = telemetry.slice(row, row + 1500);
+        if (!batch.length) continue;
+        await connection.query(
+          `INSERT INTO telemetry
+            (device_id, logged_at, power_kw, energy_kwh, dc_kw, r_v, s_v, t_v, r_a, s_a, t_a, frequency_hz, temp_c, status_label, channels)
+           VALUES ?`,
+          [batch],
+        );
+      }
+      for (let row = 0; row < readings.length; row += 1500) {
+        const batch = readings.slice(row, row + 1500);
+        if (!batch.length) continue;
+        await connection.query(
+          "INSERT INTO readings (plant_id, reading_date, hour, power_kw, energy_kwh) VALUES ?",
+          [batch],
+        );
+      }
+      const touchIds = chunk.map((group) => group.plant.id);
+      await connection.query("UPDATE plants SET source_kind = 'sheet' WHERE id IN (?)", [touchIds]);
+      const deviceIds = [...latest.keys()];
+      if (deviceIds.length) {
+        const [maxRows] = await connection.query(
+          "SELECT device_id, MAX(logged_at) AS latest FROM telemetry WHERE device_id IN (?) GROUP BY device_id",
+          [deviceIds],
+        );
+        for (const row of maxRows) {
+          const sample = latest.get(row.device_id);
+          if (!sample || String(row.latest || "").slice(0, 16) !== sample.at.slice(0, 16)) continue;
+          await connection.query(
+            "UPDATE devices SET active_kw = ?, comm_label = ?, status = 'online' WHERE id = ?",
+            [sample.power, sample.power > 0.05 ? "Generating" : "Standby", row.device_id],
+          );
+        }
+      }
+      await connection.commit();
+      for (const group of chunk) {
+        names.add(group.plant.name);
+        savedPlantIds.add(group.plant.id);
+        for (const day of group.days.values()) {
+          saved += 1;
+          sampleCount += day.samples.length;
+          energyKwh += Number(day.samples[day.samples.length - 1]?.energy || 0);
+          dates.add(day.date);
+        }
+      }
+    } catch (error) {
+      await connection.rollback();
+      pushError(null, error.sqlMessage || error.message || "Generation import failed", "other");
+      break;
+    }
+  }
+
+  if (errors.length < 40) errors.push(...extra.slice(0, 40 - errors.length));
+  return {
+    saved,
+    failed,
+    errors,
+    samples: sampleCount,
+    energyKwh,
+    names,
+    plantIds: savedPlantIds,
+    dates,
+    missing,
+    incomplete,
+    blocked,
+    other,
+  };
 }
 
 async function rebuildPlantDay(connection, plantId, date) {
@@ -1993,6 +2254,9 @@ app.post("/api/import/inverters", requireAuth, requireAdmin, wrap(async (req, re
       errors: [{ line: null, message: error.message || "Could not read the workbook" }],
     });
   }
+  const cappedInverters = capImportRows(days);
+  days = cappedInverters.rows;
+  const inverterNotice = cappedInverters.notice;
   const pool = await getPool();
   const connection = await pool.getConnection();
   const errors = [];
@@ -2052,7 +2316,7 @@ app.post("/api/import/inverters", requireAuth, requireAdmin, wrap(async (req, re
         kind: "inverters",
         uploaded: 0,
         failed: errors.length,
-        message: errors[0]?.message || "No inverter rows were imported",
+        message: withImportNotice(errors[0]?.message || "No inverter rows were imported", inverterNotice),
         errors,
       });
     }
@@ -2076,6 +2340,10 @@ app.post("/api/import/inverters", requireAuth, requireAdmin, wrap(async (req, re
     kind: "inverters",
     uploaded: saved.length,
     failed: errors.length,
+    message: withImportNotice(
+      errors.length ? `Uploaded ${saved.length}. ${errors.length} failed.` : `Uploaded ${saved.length}`,
+      inverterNotice,
+    ),
     errors,
     extra: {
       samples,
@@ -2084,6 +2352,7 @@ app.post("/api/import/inverters", requireAuth, requireAdmin, wrap(async (req, re
       name: onePlant ? saved[0].name : "",
       plantId: onePlant ? saved[0].plantId : null,
       date: oneDay ? saved[0].date : "",
+      notice: inverterNotice,
     },
   });
 }));
@@ -2106,105 +2375,55 @@ app.post("/api/import/day-data", requireAuth, requireAdmin, wrap(async (req, res
     });
   }
   if (days) {
+    const cappedGeneration = capImportRows(days);
+    days = cappedGeneration.rows;
+    const generationNotice = cappedGeneration.notice;
     const pool = await getPool();
     const connection = await pool.getConnection();
-    const saved = [];
-    const errors = [];
     try {
-      await connection.beginTransaction();
-      for (const day of days) {
-        if (!day.ucid || !day.date || !day.samples.length) {
-          errors.push({
-            line: day.line,
-            message: `Row ${day.line} needs a USC number, a date, and generation in the time columns`,
-          });
-          continue;
-        }
-        const [plants] = await connection.query(
-          "SELECT id, name, capacity_kw FROM plants WHERE ucid = ?",
-          [day.ucid],
-        );
-        const plant = plants[0];
-        if (!plant) {
-          errors.push({ line: day.line, message: `Row ${day.line}: USC ${day.ucid} is not in the portal yet` });
-          continue;
-        }
-        await connection.query("UPDATE plants SET source_kind = 'sheet' WHERE id = ?", [plant.id]);
-        const [inverters] = await connection.query(
-          "SELECT id FROM devices WHERE plant_id = ? AND (datalogger_sn IS NULL OR datalogger_sn NOT LIKE 'DL%')",
-          [plant.id],
-        );
-        if (inverters.length > 1) {
-          errors.push({
-            line: day.line,
-            message: `Row ${day.line}: USC ${day.ucid} already has inverter generation. Import that date on the inverter workbook.`,
-          });
-          continue;
-        }
-        const [devices] = await connection.query(
-          "SELECT id FROM devices WHERE plant_id = ? ORDER BY id LIMIT 1",
-          [plant.id],
-        );
-        let deviceId = devices[0]?.id;
-        if (!deviceId) {
-          const code = `D${day.ucid}`;
-          const [inserted] = await connection.query(
-            `INSERT INTO devices
-              (plant_id, device_code, serial_no, model, capacity_kw, status, active_kw, temp_c, mppt_count, datalogger_sn)
-             VALUES (?, ?, ?, 'SGTU-153', ?, 'online', 0, 0, 1, ?)`,
-            [plant.id, code, code, plant.capacity_kw, `DL${day.ucid}`],
-          );
-          deviceId = inserted.insertId;
-        }
-        const energyKwh = await writeGenerationDay(connection, plant.id, deviceId, day.date, day.samples);
-        saved.push({
-          plantId: plant.id,
-          name: plant.name,
-          date: day.date,
-          samples: day.samples.length,
-          energyKwh,
-        });
-      }
-      if (!saved.length) {
-        await connection.rollback();
-        return replyImport(res, pool, req, {
-          kind: "generation",
-          uploaded: 0,
-          failed: errors.length,
-          message: errors[0]?.message || "No date rows could be imported",
-          errors,
-        });
-      }
-      await connection.commit();
+      const outcome = await importSiteGeneration(connection, days);
+      const names = [...outcome.names];
+      const plantIds = [...outcome.plantIds];
+      const reasons = [];
+      if (outcome.missing) reasons.push(`${outcome.missing} rows use a USC number that is not in the portal yet. Import the site details first.`);
+      if (outcome.blocked) reasons.push(`${outcome.blocked} rows already have inverter generation. Use the inverter workbook for those dates.`);
+      if (outcome.incomplete) reasons.push(`${outcome.incomplete} rows are missing a USC number, a date, or the time values.`);
+      if (outcome.other) reasons.push(outcome.errors.find((item) => item.line == null)?.message || `${outcome.other} rows could not be saved.`);
+      const message = withImportNotice(
+        !outcome.failed
+          ? `Uploaded ${outcome.saved}`
+          : `${outcome.saved ? `Uploaded ${outcome.saved}. ${outcome.failed} failed.` : "Nothing was uploaded."} ${reasons.join(" ")}`.trim(),
+        generationNotice,
+      );
+      return replyImport(res, pool, req, {
+        kind: "generation",
+        uploaded: outcome.saved,
+        failed: outcome.failed,
+        message,
+        errors: outcome.errors,
+        statusCode: outcome.saved ? 200 : (outcome.errors.some((item) => !item.line) ? 500 : 400),
+        extra: {
+          days: outcome.saved,
+          samples: outcome.samples,
+          energyKwh: roundTo(outcome.energyKwh, 2),
+          name: names.length === 1 ? names[0] : "",
+          plantId: plantIds.length === 1 ? plantIds[0] : null,
+          date: outcome.dates.size === 1 ? [...outcome.dates][0] : "",
+          notice: generationNotice,
+        },
+      });
     } catch (error) {
-      await connection.rollback();
       return replyImport(res, pool, req, {
         kind: "generation",
         uploaded: 0,
-        failed: errors.length || 1,
+        failed: 1,
         message: error.message || "Generation import failed",
-        errors: [...errors, { line: null, message: error.message || "Generation import failed" }],
+        errors: [{ line: null, message: error.message || "Generation import failed" }],
         statusCode: 500,
       });
     } finally {
       connection.release();
     }
-    const plantIds = [...new Set(saved.map((item) => item.plantId))];
-    const names = [...new Set(saved.map((item) => item.name))];
-    return replyImport(res, pool, req, {
-      kind: "generation",
-      uploaded: saved.length,
-      failed: errors.length,
-      errors,
-      extra: {
-        days: saved.length,
-        samples: saved.reduce((total, item) => total + item.samples, 0),
-        energyKwh: Math.round(saved.reduce((total, item) => total + item.energyKwh, 0) * 100) / 100,
-        name: names.length === 1 ? names[0] : "",
-        plantId: plantIds.length === 1 ? plantIds[0] : null,
-        date: saved.length === 1 ? saved[0].date : "",
-      },
-    });
   }
   let parsed;
   try {
@@ -2660,6 +2879,13 @@ app.get("/api/reports/daywise", requireAuth, wrap(async (req, res) => {
 }));
 
 app.use((error, _req, res, _next) => {
+  if (error?.type === "entity.too.large" || error?.status === 413) {
+    res.status(413).json({
+      message: "This workbook is too large. Split it by month and upload each file.",
+      errors: [{ line: null, message: "The file is larger than the upload limit." }],
+    });
+    return;
+  }
   console.error(error);
   res.status(500).json({ message: "Something went wrong" });
 });

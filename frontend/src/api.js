@@ -32,6 +32,19 @@ export async function downloadFile(path, filename) {
   URL.revokeObjectURL(url);
 }
 
+function uploadFailure(xhr, data) {
+  if (data?.message) return data.message;
+  const text = String(xhr.responseText || "");
+  if (xhr.status === 413 || /entity too large|request entity too large/i.test(text)) {
+    return "This workbook is too large. Split it by month and upload each file.";
+  }
+  if (xhr.status === 502 || xhr.status === 504) {
+    return "The portal timed out while saving this workbook. Split it by month and upload again.";
+  }
+  if (!xhr.status) return "The upload did not reach the portal. Check that the server is running.";
+  return `Upload failed (${xhr.status}).`;
+}
+
 export function uploadJson(path, body, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -56,7 +69,7 @@ export function uploadJson(path, body, onProgress) {
         if (window.location.pathname !== "/login") window.location.assign("/login");
       }
       if (xhr.status >= 400) {
-        const error = new Error(data.message || "Request failed");
+        const error = new Error(uploadFailure(xhr, data));
         error.details = Array.isArray(data.errors) ? data.errors : [];
         error.data = data;
         reject(error);

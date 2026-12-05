@@ -116,10 +116,13 @@ export default function Import() {
           <strong>{result.uploaded} uploaded</strong>
           {result.failed ? <strong>{result.failed} failed</strong> : null}
           <span>
-            {result.kind === "sites"
-              ? `${result.created || 0} new, ${result.updated || 0} updated.`
-              : `${result.days || result.uploaded} ${((result.days || result.uploaded) === 1) ? "row" : "rows"}${result.samples ? `, ${result.samples} readings` : ""}${result.energyKwh != null ? `, ${result.energyKwh} kWh` : ""}.`}
-            {result.name ? ` ${result.name}.` : ""}
+            {result.failed && result.message
+              ? result.message
+              : result.kind === "sites"
+                ? `${result.created || 0} new, ${result.updated || 0} updated.`
+                : `${result.days || result.uploaded} ${((result.days || result.uploaded) === 1) ? "row" : "rows"}${result.samples ? `, ${result.samples} readings` : ""}${result.energyKwh != null ? `, ${result.energyKwh} kWh` : ""}.`}
+            {!result.failed && result.name ? ` ${result.name}.` : ""}
+            {!result.failed && result.notice ? ` ${result.notice}` : ""}
           </span>
           {result.plantId ? <Link to={`/plants/${result.plantId}?date=${result.date || ""}`}>Open plant</Link> : null}
         </div>

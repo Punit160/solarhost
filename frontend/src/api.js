@@ -32,6 +32,43 @@ export async function downloadFile(path, filename) {
   URL.revokeObjectURL(url);
 }
 
+export function uploadJson(path, body, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", path);
+    xhr.setRequestHeader("Content-Type", "application/json");
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable) return;
+      onProgress?.(Math.min(99, Math.round((event.loaded / event.total) * 100)), "upload");
+    };
+    xhr.upload.onload = () => onProgress?.(100, "save");
+    xhr.onload = () => {
+      let data = {};
+      try {
+        data = JSON.parse(xhr.responseText || "{}");
+      } catch {
+        data = {};
+      }
+      if (xhr.status === 401 && !path.startsWith("/api/auth/login")) {
+        clearSession();
+        if (window.location.pathname !== "/login") window.location.assign("/login");
+      }
+      if (xhr.status >= 400) {
+        const error = new Error(data.message || "Request failed");
+        error.details = Array.isArray(data.errors) ? data.errors : [];
+        error.data = data;
+        reject(error);
+        return;
+      }
+      resolve(data);
+    };
+    xhr.onerror = () => reject(new Error("Upload failed. Check the connection and try again."));
+    xhr.send(JSON.stringify(body));
+  });
+}
+
 export async function api(path, options = {}) {
   const headers = { ...(options.headers || {}) };
   if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {

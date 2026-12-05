@@ -1,12 +1,38 @@
-import { useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, downloadFile } from "../api.js";
+import { api, downloadFile, formatWhen, uploadJson } from "../api.js";
 import { Icon } from "../icons.jsx";
 import { Banner } from "../ui.jsx";
 
 const DAY_FIELDS = ["USC No", "Date", "Total energy", "06:00", "06:15", "…", "18:30"];
 const SITE_FIELDS = ["UCID", "Site Name", "Location", "CA number", "District", "Capacity", "Status", "Today KWh", "Total KWh/MWh", "Alerts", "Last Update"];
 const INVERTER_FIELDS = ["UCID", "Inverter serial", "Logger", "Capacity", "Date", "Total energy", "06:00–18:30", "PV kW or PV V/A", "DC power", "AC V R/Y/B", "AC I R/Y/B", "Frequency", "Power factor", "INV temp"];
+const KIND_LABEL = { sites: "Site details", generation: "Site generation", inverters: "Inverter generation" };
+
+function ImportProgress({ progress, phase }) {
+  const label = phase === "save" ? "Saving rows…" : `Uploading ${progress}%`;
+  return (
+    <div className="import-progress" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
+      <div className="import-progress-track">
+        <span style={{ width: `${phase === "save" ? 100 : progress}%` }} />
+      </div>
+      <strong>{label}</strong>
+    </div>
+  );
+}
+
+function ErrorList({ rows }) {
+  if (!rows?.length) return null;
+  return (
+    <ul className="import-errors">
+      {rows.map((row, index) => (
+        <li key={`${row.line || "file"}-${index}`}>
+          {row.message}
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 function fileBase64(file) {
   return new Promise((resolve, reject) => {
@@ -22,58 +48,61 @@ export default function Import() {
   const [siteFile, setSiteFile] = useState(null);
   const [inverterFile, setInverterFile] = useState(null);
   const [result, setResult] = useState(null);
+  const [errorRows, setErrorRows] = useState([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
+  const [progress, setProgress] = useState(0);
+  const [phase, setPhase] = useState("upload");
+  const [logs, setLogs] = useState([]);
+  const [openLog, setOpenLog] = useState(null);
 
-  async function submitExcel(event) {
-    event.preventDefault();
-    if (!excelFile) return;
-    setBusy("excel");
+  function loadLogs() {
+    api("/api/import/logs").then((data) => setLogs(data.logs || [])).catch(() => {});
+  }
+
+  useEffect(() => {
+    loadLogs();
+  }, []);
+
+  async function runImport(kind, file, path) {
+    setBusy(kind);
+    setProgress(0);
+    setPhase("upload");
     setError("");
+    setErrorRows([]);
+    setResult(null);
     try {
-      setResult(await api("/api/import/day-data", {
-        method: "POST",
-        body: JSON.stringify({ fileBase64: await fileBase64(excelFile) }),
-      }));
+      const encoded = await fileBase64(file);
+      const data = await uploadJson(path, { fileName: file.name, fileBase64: encoded }, (percent, nextPhase) => {
+        setProgress(percent);
+        setPhase(nextPhase);
+      });
+      setResult(data);
+      setErrorRows(data.errors || []);
+      if (data.status === "failed") setError(data.message);
     } catch (err) {
       setError(err.message);
+      setErrorRows(err.details || []);
+      if (err.data?.uploaded != null) setResult(err.data);
     } finally {
       setBusy("");
+      loadLogs();
     }
   }
 
-  async function submitSites(event) {
+  function submitExcel(event) {
     event.preventDefault();
-    if (!siteFile) return;
-    setBusy("sites");
-    setError("");
-    try {
-      setResult(await api("/api/import/plants", {
-        method: "POST",
-        body: JSON.stringify({ fileBase64: await fileBase64(siteFile) }),
-      }));
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setBusy("");
-    }
+    if (excelFile) runImport("generation", excelFile, "/api/import/day-data");
   }
 
-  async function submitInverters(event) {
+  function submitSites(event) {
     event.preventDefault();
-    if (!inverterFile) return;
-    setBusy("inverters");
-    setError("");
-    try {
-      setResult(await api("/api/import/inverters", {
-        method: "POST",
-        body: JSON.stringify({ fileBase64: await fileBase64(inverterFile) }),
-      }));
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setBusy("");
-    }
+    if (siteFile) runImport("sites", siteFile, "/api/import/plants");
+  }
+
+  function submitInverters(event) {
+    event.preventDefault();
+    if (inverterFile) runImport("inverters", inverterFile, "/api/import/inverters");
   }
 
   return (
@@ -82,26 +111,21 @@ export default function Import() {
         title="Import"
         meta="Admin only. Use the reference file for each upload so the columns match the portal."
       />
-      {error ? <div className="form-error">{error}</div> : null}
-      {result?.samples ? (
-        <div className="import-ok">
-          Imported {result.days || 1} {(result.days || 1) === 1 ? "day" : "days"}
-          {result.name ? ` for ${result.name}` : ""}. {result.samples} readings, {result.energyKwh} kWh.
-          {result.plantId ? (
-            <>
-              {" "}
-              <Link to={`/plants/${result.plantId}?date=${result.date || ""}`}>Open plant</Link>
-            </>
-          ) : null}
-          {result.errors?.length ? ` ${result.errors.length} rows failed. ${result.errors[0].message}` : ""}
+      {result && result.status !== "failed" ? (
+        <div className={result.status === "partial" ? "import-warn" : "import-ok"}>
+          <strong>{result.uploaded} uploaded</strong>
+          {result.failed ? <strong>{result.failed} failed</strong> : null}
+          <span>
+            {result.kind === "sites"
+              ? `${result.created || 0} new, ${result.updated || 0} updated.`
+              : `${result.days || result.uploaded} ${((result.days || result.uploaded) === 1) ? "row" : "rows"}${result.samples ? `, ${result.samples} readings` : ""}${result.energyKwh != null ? `, ${result.energyKwh} kWh` : ""}.`}
+            {result.name ? ` ${result.name}.` : ""}
+          </span>
+          {result.plantId ? <Link to={`/plants/${result.plantId}?date=${result.date || ""}`}>Open plant</Link> : null}
         </div>
       ) : null}
-      {result && !result.samples ? (
-        <div className="import-ok">
-          Created {result.created}, updated {result.updated}.
-          {result.errors?.length ? ` ${result.errors.length} rows failed. ${result.errors[0].message}` : ""}
-        </div>
-      ) : null}
+      {error ? <div className="form-error" role="alert">{error}</div> : null}
+      <ErrorList rows={errorRows} />
 
       <div className="import-grid">
         <form className="import-card" onSubmit={submitExcel}>
@@ -129,6 +153,7 @@ export default function Import() {
               }}
             />
           </label>
+          {busy === "generation" ? <ImportProgress progress={progress} phase={phase} /> : null}
           <footer>
             <button
               type="button"
@@ -138,7 +163,7 @@ export default function Import() {
               Reference template
             </button>
             <button className="primary" type="submit" disabled={busy !== "" || !excelFile}>
-              {busy === "excel" ? "Importing…" : "Import Excel"}
+              {busy === "generation" ? (phase === "save" ? "Saving…" : `Uploading ${progress}%`) : "Import Excel"}
             </button>
           </footer>
         </form>
@@ -168,6 +193,7 @@ export default function Import() {
               }}
             />
           </label>
+          {busy === "sites" ? <ImportProgress progress={progress} phase={phase} /> : null}
           <footer>
             <button
               type="button"
@@ -177,7 +203,7 @@ export default function Import() {
               Reference template
             </button>
             <button className="primary" type="submit" disabled={busy !== "" || !siteFile}>
-              {busy === "sites" ? "Importing…" : "Import sites"}
+              {busy === "sites" ? (phase === "save" ? "Saving…" : `Uploading ${progress}%`) : "Import sites"}
             </button>
           </footer>
         </form>
@@ -207,6 +233,7 @@ export default function Import() {
               }}
             />
           </label>
+          {busy === "inverters" ? <ImportProgress progress={progress} phase={phase} /> : null}
           <footer>
             <button
               type="button"
@@ -216,11 +243,61 @@ export default function Import() {
               Reference template
             </button>
             <button className="primary" type="submit" disabled={busy !== "" || !inverterFile}>
-              {busy === "inverters" ? "Importing…" : "Import inverters"}
+              {busy === "inverters" ? (phase === "save" ? "Saving…" : `Uploading ${progress}%`) : "Import inverters"}
             </button>
           </footer>
         </form>
       </div>
+
+      <section className="panel import-log">
+        <h3>Upload log</h3>
+        {logs.length ? (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>When</th>
+                  <th>File</th>
+                  <th>Type</th>
+                  <th>Uploaded</th>
+                  <th>Failed</th>
+                  <th>Result</th>
+                </tr>
+              </thead>
+              <tbody>
+                {logs.map((log) => (
+                  <Fragment key={log.id}>
+                    <tr>
+                      <td>{formatWhen(log.createdAt)}</td>
+                      <td>
+                        <strong>{log.fileName}</strong>
+                        <div className="muted">{log.user}</div>
+                      </td>
+                      <td>{KIND_LABEL[log.kind] || log.kind}</td>
+                      <td>{log.uploaded}</td>
+                      <td>{log.failed}</td>
+                      <td>
+                        <button type="button" className="soft" onClick={() => setOpenLog(openLog === log.id ? null : log.id)}>
+                          {log.status === "success" ? "Success" : log.status === "partial" ? "Partial" : "Failed"}
+                        </button>
+                      </td>
+                    </tr>
+                    {openLog === log.id ? (
+                      <tr key={`${log.id}-detail`}>
+                        <td colSpan={6}>
+                          <p>{log.message}</p>
+                          <ErrorList rows={log.errors} />
+                          {!log.errors?.length ? <p className="muted">No row errors.</p> : null}
+                        </td>
+                      </tr>
+                    ) : null}
+                  </Fragment>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : <p className="empty">No uploads yet.</p>}
+      </section>
     </div>
   );
 }

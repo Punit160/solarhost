@@ -383,6 +383,22 @@ export async function ensurePortalDetails(pool) {
     )
   `);
 
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS import_logs (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      user_id INT NULL,
+      kind ENUM('sites', 'generation', 'inverters') NOT NULL,
+      file_name VARCHAR(180) NOT NULL,
+      status ENUM('success', 'partial', 'failed') NOT NULL,
+      uploaded INT NOT NULL DEFAULT 0,
+      failed INT NOT NULL DEFAULT 0,
+      message VARCHAR(500) NULL,
+      errors JSON NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_import_logs_created (created_at)
+    )
+  `);
+
   const [plants] = await pool.query(
     `SELECT id, maintenance_state, maintenance_note, maintenance_from, maintenance_until
      FROM plants WHERE maintenance_state <> 'none'`,

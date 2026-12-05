@@ -1475,6 +1475,84 @@ function beneficiaryFromCsv(text) {
   }));
 }
 
+function importFileName(req) {
+  const name = String(req.body?.fileName || "workbook.xlsx").trim();
+  return name.slice(0, 180) || "workbook.xlsx";
+}
+
+async function saveImportLog(pool, row) {
+  await pool.query(
+    `INSERT INTO import_logs (user_id, kind, file_name, status, uploaded, failed, message, errors)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      row.userId || null,
+      row.kind,
+      row.fileName,
+      row.status,
+      row.uploaded,
+      row.failed,
+      String(row.message || "").slice(0, 500),
+      JSON.stringify((row.errors || []).slice(0, 300)),
+    ],
+  );
+}
+
+async function replyImport(res, pool, req, { kind, uploaded, failed, message, errors = [], statusCode = 400, extra = {} }) {
+  const status = uploaded > 0 ? (failed > 0 ? "partial" : "success") : "failed";
+  const summary = message || (
+    status === "success"
+      ? `Uploaded ${uploaded}`
+      : status === "partial"
+        ? `Uploaded ${uploaded}. ${failed} failed.`
+        : (errors[0]?.message || "Nothing was uploaded")
+  );
+  await saveImportLog(pool, {
+    userId: req.user?.id,
+    kind,
+    fileName: importFileName(req),
+    status,
+    uploaded,
+    failed,
+    message: summary,
+    errors,
+  });
+  return res.status(status === "failed" ? statusCode : 200).json({
+    kind,
+    uploaded,
+    failed,
+    status,
+    message: summary,
+    errors,
+    ...extra,
+  });
+}
+
+app.get("/api/import/logs", requireAuth, requireAdmin, wrap(async (req, res) => {
+  const pool = await getPool();
+  const [rows] = await pool.query(
+    `SELECT l.id, l.kind, l.file_name, l.status, l.uploaded, l.failed, l.message, l.errors, l.created_at,
+            u.full_name
+     FROM import_logs l
+     LEFT JOIN users u ON u.id = l.user_id
+     ORDER BY l.id DESC
+     LIMIT 40`,
+  );
+  res.json({
+    logs: rows.map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      fileName: row.file_name,
+      status: row.status,
+      uploaded: Number(row.uploaded),
+      failed: Number(row.failed),
+      message: row.message,
+      errors: typeof row.errors === "string" ? JSON.parse(row.errors || "[]") : (row.errors || []),
+      createdAt: row.created_at,
+      user: row.full_name || "",
+    })),
+  });
+}));
+
 app.post("/api/import/plants", requireAuth, requireAdmin, wrap(async (req, res) => {
   let rows = [];
   try {
@@ -1487,10 +1565,34 @@ app.post("/api/import/plants", requireAuth, requireAdmin, wrap(async (req, res) 
       rows = beneficiaryFromCsv(req.body?.csv);
     }
   } catch (error) {
-    return res.status(400).json({ message: error.message || "Could not read the workbook" });
+    const pool = await getPool();
+    return replyImport(res, pool, req, {
+      kind: "sites",
+      uploaded: 0,
+      failed: 1,
+      message: error.message || "Could not read the workbook",
+      errors: [{ line: null, message: error.message || "Could not read the workbook" }],
+    });
   }
-  if (!rows.length) return res.status(400).json({ message: "The file has no data rows" });
-  if (rows.length > 5000) return res.status(400).json({ message: "Import up to 5000 rows at a time" });
+  const poolForReject = await getPool();
+  if (!rows.length) {
+    return replyImport(res, poolForReject, req, {
+      kind: "sites",
+      uploaded: 0,
+      failed: 0,
+      message: "The file has no data rows",
+      errors: [{ line: null, message: "The file has no data rows. Fill the sheet below the header and upload it again." }],
+    });
+  }
+  if (rows.length > 5000) {
+    return replyImport(res, poolForReject, req, {
+      kind: "sites",
+      uploaded: 0,
+      failed: rows.length,
+      message: "Import up to 5000 rows at a time",
+      errors: [{ line: null, message: `This file has ${rows.length} rows. Split it into files of 5000 rows or fewer.` }],
+    });
+  }
 
   if (rows[0]?.dashboard) {
     const pool = await getPool();
@@ -1532,7 +1634,13 @@ app.post("/api/import/plants", requireAuth, requireAdmin, wrap(async (req, res) 
         created += 1;
       }
     }
-    return res.json({ created, updated, errors });
+    return replyImport(res, pool, req, {
+      kind: "sites",
+      uploaded: created + updated,
+      failed: errors.length,
+      errors,
+      extra: { created, updated },
+    });
   }
 
   const pool = await getPool();
@@ -1620,7 +1728,13 @@ app.post("/api/import/plants", requireAuth, requireAdmin, wrap(async (req, res) 
     }
   }
 
-  res.json({ created, updated, errors });
+  return replyImport(res, pool, req, {
+    kind: "sites",
+    uploaded: created + updated,
+    failed: errors.length,
+    errors,
+    extra: { created, updated },
+  });
 }));
 
 function parseReportDate(value) {
@@ -1870,7 +1984,14 @@ app.post("/api/import/inverters", requireAuth, requireAdmin, wrap(async (req, re
   try {
     days = parseInverterWorkbook(Buffer.from(encoded, "base64"));
   } catch (error) {
-    return res.status(400).json({ message: error.message || "Could not read the workbook" });
+    const pool = await getPool();
+    return replyImport(res, pool, req, {
+      kind: "inverters",
+      uploaded: 0,
+      failed: 1,
+      message: error.message || "Could not read the workbook",
+      errors: [{ line: null, message: error.message || "Could not read the workbook" }],
+    });
   }
   const pool = await getPool();
   const connection = await pool.getConnection();
@@ -1927,25 +2048,43 @@ app.post("/api/import/inverters", requireAuth, requireAdmin, wrap(async (req, re
     }
     if (!saved.length) {
       await connection.rollback();
-      return res.status(400).json({ message: errors[0]?.message || "No inverter rows were imported", errors });
+      return replyImport(res, pool, req, {
+        kind: "inverters",
+        uploaded: 0,
+        failed: errors.length,
+        message: errors[0]?.message || "No inverter rows were imported",
+        errors,
+      });
     }
     await connection.commit();
   } catch (error) {
     await connection.rollback();
-    throw error;
+    return replyImport(res, pool, req, {
+      kind: "inverters",
+      uploaded: 0,
+      failed: errors.length || 1,
+      message: error.message || "Inverter import failed",
+      errors: [...errors, { line: null, message: error.message || "Inverter import failed" }],
+      statusCode: 500,
+    });
   } finally {
     connection.release();
   }
   const onePlant = new Set(saved.map((item) => item.plantId)).size === 1;
   const oneDay = new Set(saved.map((item) => item.date)).size === 1;
-  res.json({
-    samples,
-    days: saved.length,
-    energyKwh: roundTo(energyKwh, 2),
-    name: onePlant ? saved[0].name : "",
-    plantId: onePlant ? saved[0].plantId : null,
-    date: oneDay ? saved[0].date : "",
+  return replyImport(res, pool, req, {
+    kind: "inverters",
+    uploaded: saved.length,
+    failed: errors.length,
     errors,
+    extra: {
+      samples,
+      days: saved.length,
+      energyKwh: roundTo(energyKwh, 2),
+      name: onePlant ? saved[0].name : "",
+      plantId: onePlant ? saved[0].plantId : null,
+      date: oneDay ? saved[0].date : "",
+    },
   });
 }));
 
@@ -1957,7 +2096,14 @@ app.post("/api/import/day-data", requireAuth, requireAdmin, wrap(async (req, res
   try {
     days = parseGenerationWorkbook(buffer);
   } catch (error) {
-    return res.status(400).json({ message: error.message || "Could not read the workbook" });
+    const pool = await getPool();
+    return replyImport(res, pool, req, {
+      kind: "generation",
+      uploaded: 0,
+      failed: 1,
+      message: error.message || "Could not read the workbook",
+      errors: [{ line: null, message: error.message || "Could not read the workbook" }],
+    });
   }
   if (days) {
     const pool = await getPool();
@@ -2021,32 +2167,57 @@ app.post("/api/import/day-data", requireAuth, requireAdmin, wrap(async (req, res
       }
       if (!saved.length) {
         await connection.rollback();
-        return res.status(400).json({ message: errors[0]?.message || "No date rows could be imported", errors });
+        return replyImport(res, pool, req, {
+          kind: "generation",
+          uploaded: 0,
+          failed: errors.length,
+          message: errors[0]?.message || "No date rows could be imported",
+          errors,
+        });
       }
       await connection.commit();
     } catch (error) {
       await connection.rollback();
-      throw error;
+      return replyImport(res, pool, req, {
+        kind: "generation",
+        uploaded: 0,
+        failed: errors.length || 1,
+        message: error.message || "Generation import failed",
+        errors: [...errors, { line: null, message: error.message || "Generation import failed" }],
+        statusCode: 500,
+      });
     } finally {
       connection.release();
     }
     const plantIds = [...new Set(saved.map((item) => item.plantId))];
     const names = [...new Set(saved.map((item) => item.name))];
-    return res.json({
-      days: saved.length,
-      samples: saved.reduce((total, item) => total + item.samples, 0),
-      energyKwh: Math.round(saved.reduce((total, item) => total + item.energyKwh, 0) * 100) / 100,
-      name: names.length === 1 ? names[0] : "",
-      plantId: plantIds.length === 1 ? plantIds[0] : null,
-      date: saved.length === 1 ? saved[0].date : "",
+    return replyImport(res, pool, req, {
+      kind: "generation",
+      uploaded: saved.length,
+      failed: errors.length,
       errors,
+      extra: {
+        days: saved.length,
+        samples: saved.reduce((total, item) => total + item.samples, 0),
+        energyKwh: Math.round(saved.reduce((total, item) => total + item.energyKwh, 0) * 100) / 100,
+        name: names.length === 1 ? names[0] : "",
+        plantId: plantIds.length === 1 ? plantIds[0] : null,
+        date: saved.length === 1 ? saved[0].date : "",
+      },
     });
   }
   let parsed;
   try {
     parsed = parseDayWorkbook(buffer);
   } catch (error) {
-    return res.status(400).json({ message: error.message || "Could not read the workbook" });
+    const pool = await getPool();
+    return replyImport(res, pool, req, {
+      kind: "generation",
+      uploaded: 0,
+      failed: 1,
+      message: error.message || "Could not read the workbook",
+      errors: [{ line: null, message: error.message || "Could not read the workbook" }],
+    });
   }
   const pool = await getPool();
   const connection = await pool.getConnection();
@@ -2145,21 +2316,34 @@ app.post("/api/import/day-data", requireAuth, requireAdmin, wrap(async (req, res
     }
 
     await connection.commit();
-    res.json({
-      plantId,
-      deviceId,
-      name: parsed.name,
-      ucid: parsed.ucid,
-      district: parsed.district,
-      date: parsed.date,
-      days: 1,
-      samples: parsed.samples.length,
-      created,
-      energyKwh: last.energy,
+    return replyImport(res, pool, req, {
+      kind: "generation",
+      uploaded: 1,
+      failed: 0,
+      errors: [],
+      extra: {
+        plantId,
+        deviceId,
+        name: parsed.name,
+        ucid: parsed.ucid,
+        district: parsed.district,
+        date: parsed.date,
+        days: 1,
+        samples: parsed.samples.length,
+        created,
+        energyKwh: last.energy,
+      },
     });
   } catch (error) {
     await connection.rollback();
-    throw error;
+    return replyImport(res, pool, req, {
+      kind: "generation",
+      uploaded: 0,
+      failed: 1,
+      message: error.message || "Generation import failed",
+      errors: [{ line: null, message: error.message || "Generation import failed" }],
+      statusCode: 500,
+    });
   } finally {
     connection.release();
   }

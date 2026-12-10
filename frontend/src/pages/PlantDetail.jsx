@@ -51,7 +51,7 @@ export default function PlantDetail() {
             <span>UCID: {plant.ucid}</span>
             <span>{plant.district}</span>
             <span>{plant.inverter_count} Inverter{Number(plant.inverter_count) === 1 ? "" : "s"}</span>
-            {plant.commissioned_on ? <span>Commissioned: {formatDay(plant.commissioned_on)}</span> : null}
+            <span>Commissioning date: {plant.commissioned_on ? formatDay(plant.commissioned_on) : "—"}</span>
           </div>
         </div>
         <div className="hero-actions">
@@ -99,7 +99,7 @@ export default function PlantDetail() {
               <div><span>USC number</span><strong>{plant.ucid}</strong></div>
               <div><span>District</span><strong>{plant.district}</strong></div>
               <div><span>State</span><strong>{plant.state_name || "—"}</strong></div>
-              <div><span>Installed</span><strong>{plant.commissioned_on ? formatDay(plant.commissioned_on) : "—"}</strong></div>
+              <div><span>Commissioning date</span><strong>{plant.commissioned_on ? formatDay(plant.commissioned_on) : "—"}</strong></div>
             </div>
             <div className="facts">
               <div><span>Capacity</span><strong>{formatNumber(plant.capacity_kw, 2)} kW</strong></div>
@@ -238,19 +238,28 @@ export default function PlantDetail() {
             colors: [range === "year" ? "#0284c7" : "#10b981"],
             yTitle: "Generation",
             unit: "kWh",
-            onSelect: (index) => {
-              const point = curvePoints[index];
+            onSelect: (index, label) => {
+              let point = curvePoints[index];
+              if (label != null && (!point || String(point.label) !== String(label))) {
+                point = curvePoints.find((item) => String(item.label) === String(label)) || point;
+              }
               if (!point) return;
               if (range === "month") {
-                setDate(`${date.slice(0, 7)}-${point.key || String(point.label).padStart(2, "0")}`);
+                const day = String(point.key || point.label).padStart(2, "0");
+                setDate(`${date.slice(0, 7)}-${day}`);
                 setRange("day");
               } else if (range === "year") {
-                setDate(`${date.slice(0, 4)}-${point.key}-01`);
+                const month = String(point.key || "").padStart(2, "0");
+                if (month === "00") return;
+                setDate(`${date.slice(0, 4)}-${month}-01`);
                 setRange("month");
               } else if (range === "lifetime") {
-                setDate(`${point.key}-01-01`);
+                const year = String(point.key || point.label);
+                if (!/^\d{4}$/.test(year)) return;
+                setDate(`${year}-01-01`);
                 setRange("year");
               }
+              document.getElementById("curve")?.scrollIntoView({ block: "start" });
             },
           }}
         />
@@ -335,7 +344,7 @@ export default function PlantDetail() {
             <tbody>
               {daywise.map((day) => (
                 <tr key={day.date}>
-                  <td><button type="button" className="soft" onClick={() => { setDate(String(day.date).slice(0, 10)); setRange("day"); }}>{formatDay(day.date)}</button></td>
+                  <td><button type="button" className="soft" onClick={() => { setDate(String(day.date).slice(0, 10)); setRange("day"); document.getElementById("curve")?.scrollIntoView({ block: "start" }); }}>{formatDay(day.date)}</button></td>
                   <td className="kwh">{formatNumber(day.energyKwh, 2)} kWh</td>
                   <td>{formatNumber(day.totalKwh, 2)} kWh</td>
                   <td>{formatNumber(day.dayCo2, 2)} kg</td>

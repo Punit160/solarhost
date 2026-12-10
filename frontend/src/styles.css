@@ -382,6 +382,7 @@ tbody tr:hover { background: #f5f8fc; }
 .curve .line.dc { stroke: #0f766e; stroke-width: 2; }
 .curve .area { fill: url(#powerFill); stroke: none; }
 .analytics-chart { min-height: 360px; padding: 0 8px 8px; }
+.analytics-chart .apexcharts-bar-area { cursor: pointer; }
 .curve .peak-line { stroke: #fb923c; stroke-dasharray: 3 4; }
 .curve .peak-dot { fill: #f97316; stroke: white; stroke-width: 2; }
 .curve .unit { font-size: 11px; fill: #94a3b8; }

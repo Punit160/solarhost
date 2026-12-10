@@ -72,7 +72,15 @@ function kilowattList(value) {
 
 function excelDate(value) {
   const text = String(value ?? "").trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  if (/^\d{4}-\d{2}-\d{2}/.test(text)) return text.slice(0, 10);
+  const slash = text.match(/^(\d{1,2})[/.](\d{1,2})[/.](\d{4})$/);
+  if (slash) {
+    const day = Number(slash[1]);
+    const month = Number(slash[2]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${slash[3]}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
+  }
   const named = text.match(/^(\d{1,2})\s+([A-Za-z]{3,})\s+(\d{4})$/);
   if (named) {
     const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
@@ -132,7 +140,7 @@ function parseBeneficiarySheet(rows) {
     devices: columnIndex(headers, "divice", "device id", "inverter no"),
     loggers: columnIndex(headers, "datalogger"),
     output: columnIndex(headers, "out config"),
-    installed: columnIndex(headers, "date inst", "commissioned"),
+    installed: columnIndex(headers, "date inst", "commissioning", "commissioned"),
     state: columnIndex(headers, "state"),
   };
   if (columns.ucid < 0 || columns.name < 0 || columns.district < 0 || columns.capacity < 0) {
@@ -211,13 +219,16 @@ function districtOf(row) {
 }
 
 const DASHBOARD_COLUMNS = [
-  "UCID", "Site Name", "LOCATION", "CA NUMBER", "District", "Capacity", "Status", "Today KWh", "Total KWh/MWh", "Alerts", "Last Update",
+  "UCID", "Site Name", "LOCATION", "CA NUMBER", "District", "Capacity", "Status", "Commissioning date", "Today KWh", "Total KWh/MWh", "Alerts", "Last Update",
 ];
 
 function parseDashboardWorkbook(buffer) {
   const rows = readWorkbook(buffer);
-  const headerIndex = rows.findIndex((row) => row.some((cell) => /site name/i.test(String(cell))));
-  if (headerIndex < 0) throw new Error("The site workbook needs a header row.");
+  const headerIndex = rows.findIndex((row) => {
+    const keys = row.map(headerKey);
+    return keys.some((key) => key === "ucid" || key.includes("usc") || key.includes("site name"));
+  });
+  if (headerIndex < 0) throw new Error("The site workbook needs a UCID column.");
   const headers = rows[headerIndex].map(headerKey);
   const columns = {
     ucid: findColumn(headers, ["ucid", "usc"]),
@@ -227,30 +238,37 @@ function parseDashboardWorkbook(buffer) {
     district: findColumn(headers, ["district"]),
     capacity: findColumn(headers, ["capacity"]),
     status: findColumn(headers, ["status"]),
+    commissioned: findColumn(headers, ["commissioning", "date inst", "installed"]),
     today: findColumn(headers, ["today kwh", "today"]),
     total: findColumn(headers, ["total kwh", "total"]),
     alerts: findColumn(headers, ["alerts"]),
     updated: findColumn(headers, ["last update", "updated"]),
   };
-  if (columns.ucid < 0 || columns.name < 0 || columns.district < 0 || columns.capacity < 0) {
-    throw new Error("UCID, site name, district, and capacity columns are required.");
-  }
+  if (columns.ucid < 0) throw new Error("The site workbook needs a UCID column.");
   const cell = (row, index) => (index < 0 ? "" : String(row[index] ?? "").trim());
-  return rows.slice(headerIndex + 1).map((row, offset) => ({
-    line: headerIndex + offset + 2,
-    ucid: cell(row, columns.ucid),
-    name: cell(row, columns.name),
-    location: cell(row, columns.location),
-    caNumber: cell(row, columns.caNumber),
-    district: cell(row, columns.district),
-    capacity: Number(String(cell(row, columns.capacity)).replace(/kw/i, "").replace(/,/g, "").trim()),
-    status: /off/i.test(cell(row, columns.status)) ? "offline" : "online",
-    todayKwh: optionalNumber(cell(row, columns.today)),
-    totalText: cell(row, columns.total),
-    alerts: optionalNumber(cell(row, columns.alerts)),
-    updated: cell(row, columns.updated),
-    dashboard: true,
-  })).filter((row) => row.ucid || row.name);
+  return rows.slice(headerIndex + 1).map((row, offset) => {
+    const capacityText = cell(row, columns.capacity).replace(/kw/i, "").replace(/,/g, "").trim();
+    const commissionedText = cell(row, columns.commissioned);
+    const statusText = cell(row, columns.status);
+    return {
+      line: headerIndex + offset + 2,
+      ucid: cell(row, columns.ucid),
+      name: cell(row, columns.name),
+      location: cell(row, columns.location),
+      caNumber: cell(row, columns.caNumber),
+      district: cell(row, columns.district),
+      capacityText,
+      capacity: capacityText === "" ? null : Number(capacityText),
+      status: statusText ? (/off/i.test(statusText) ? "offline" : "online") : "",
+      commissionedText,
+      commissioned: commissionedText ? (excelDate(commissionedText) || null) : null,
+      todayKwh: optionalNumber(cell(row, columns.today)),
+      totalText: cell(row, columns.total),
+      alerts: optionalNumber(cell(row, columns.alerts)),
+      updated: cell(row, columns.updated),
+      dashboard: true,
+    };
+  }).filter((row) => row.ucid || row.name);
 }
 
 export {

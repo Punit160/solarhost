@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, formatNumber, queryString } from "../api.js";
+import { api, formatDay, formatNumber, queryString } from "../api.js";
 import { useAuth } from "../auth.js";
 import { Icon } from "../icons.jsx";
 import { Banner, Empty, Pager, Stats, StatusPill } from "../ui.jsx";
@@ -122,6 +122,7 @@ export default function Plants() {
                 <th>Plant / site name and details</th>
                 <th>District</th>
                 <th>Capacity</th>
+                <th>Commissioning date</th>
                 <th>Status</th>
                 <th>Today kWh</th>
                 <th>Total</th>
@@ -149,6 +150,7 @@ export default function Plants() {
                   </td>
                   <td>{plant.district}</td>
                   <td className="kw">{formatNumber(plant.capacity_kw, 1)} kW</td>
+                  <td>{plant.commissioned_on ? formatDay(plant.commissioned_on) : "—"}</td>
                   <td><StatusPill status={plant.status} /></td>
                   <td className="kwh">{formatNumber(plant.today_kwh, 2)} kWh</td>
                   <td>{plant.sheet_total_text || "—"}</td>

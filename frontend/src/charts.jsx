@@ -25,14 +25,6 @@ function buildOptions(spec) {
         tools: { download: true, zoom: !bar, zoomin: !bar, zoomout: !bar, pan: !bar, reset: true },
       },
       animations: { enabled: false },
-      events: {
-        dataPointSelection(_event, _chart, config) {
-          if (config?.dataPointIndex >= 0) spec.onSelect?.(config.dataPointIndex);
-        },
-        click(_event, _chart, config) {
-          if (config?.dataPointIndex >= 0) spec.onSelect?.(config.dataPointIndex);
-        },
-      },
     },
     series: spec.series,
     colors: spec.colors || PALETTE,
@@ -138,6 +130,15 @@ function buildOptions(spec) {
   };
 }
 
+function clickedPointIndex(event, config) {
+  const bar = event?.target?.closest?.(".apexcharts-bar-area, .apexcharts-marker");
+  const fromBar = Number(bar?.getAttribute("j"));
+  if (Number.isInteger(fromBar) && fromBar >= 0) return fromBar;
+  const fromConfig = Number(config?.dataPointIndex);
+  if (Number.isInteger(fromConfig) && fromConfig >= 0) return fromConfig;
+  return -1;
+}
+
 export function AnalyticsChart({ spec }) {
   const host = useRef(null);
   const specRef = useRef(spec);
@@ -147,7 +148,7 @@ export function AnalyticsChart({ spec }) {
     axis: spec?.axis,
     title: spec?.yTitle,
     categories: spec?.categories,
-    series: spec?.series?.map((item) => ({ name: item.name, n: item.data?.length, first: item.data?.[0], last: item.data?.[item.data.length - 1] })),
+    series: spec?.series,
   });
 
   useEffect(() => {
@@ -155,7 +156,16 @@ export function AnalyticsChart({ spec }) {
     if (!parent || !specRef.current?.series?.length) return undefined;
     const el = document.createElement("div");
     parent.replaceChildren(el);
-    const chart = new ApexCharts(el, buildOptions(specRef.current));
+    const options = buildOptions(specRef.current);
+    options.chart.events = {
+      dataPointSelection(event, _chart, config) {
+        const current = specRef.current;
+        const index = clickedPointIndex(event, config);
+        if (!current?.onSelect || index < 0) return;
+        current.onSelect(index, current.categories?.[index]);
+      },
+    };
+    const chart = new ApexCharts(el, options);
     chart.render();
     return () => {
       chart.destroy();

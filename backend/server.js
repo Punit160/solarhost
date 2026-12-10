@@ -127,7 +127,7 @@ async function findPlantForUser(pool, user, id) {
 
 async function findDeviceForUser(pool, user, id) {
   const [rows] = await pool.query(
-    `SELECT d.*, p.name AS plant_name, p.ucid, p.district, p.id AS plant_id, p.capacity_kw AS plant_capacity_kw
+    `SELECT d.*, p.name AS plant_name, p.ucid, p.district, p.id AS plant_id, p.capacity_kw AS plant_capacity_kw, p.commissioned_on
      FROM devices d JOIN plants p ON p.id = d.plant_id
      WHERE d.id = ?`,
     [id],
@@ -179,6 +179,30 @@ function outsideMaintenance(plantExpr, dateExpr) {
   )`;
 }
 
+function dayText(value) {
+  if (!value) return "";
+  return String(value).slice(0, 10);
+}
+
+function generationOpen(commissioned, date) {
+  const start = dayText(commissioned);
+  if (!start) return true;
+  return dayText(date) > start;
+}
+
+function readingAfterCommission(dateExpr = "r.reading_date", column = "p.commissioned_on") {
+  return `(${column} IS NULL OR ${dateExpr} > ${column})`;
+}
+
+function telemetryAfterCommission(timeExpr = "t.logged_at", column = "p.commissioned_on") {
+  return `(${column} IS NULL OR ${timeExpr} >= DATE_ADD(${column}, INTERVAL 1 DAY))`;
+}
+
+async function plantCommissioned(pool, plantId) {
+  const [rows] = await pool.query("SELECT commissioned_on FROM plants WHERE id = ?", [plantId]);
+  return dayText(rows[0]?.commissioned_on);
+}
+
 async function maintenanceWindows(pool, plantId) {
   const [rows] = await pool.query(
     "SELECT from_date, to_date FROM maintenance_logs WHERE plant_id = ?",
@@ -217,6 +241,7 @@ async function generationSoFar(pool, plantIds) {
     `SELECT d.plant_id, ROUND(COALESCE(SUM(t.energy_kwh), 0), 2) AS energy
      FROM telemetry t
      JOIN devices d ON d.id = t.device_id
+     JOIN plants p ON p.id = d.plant_id
      JOIN (
        SELECT device_id, MAX(logged_at) AS logged_at
        FROM telemetry
@@ -224,6 +249,7 @@ async function generationSoFar(pool, plantIds) {
        GROUP BY device_id
      ) latest ON latest.device_id = t.device_id AND latest.logged_at = t.logged_at
      WHERE d.plant_id IN (${open.map(() => "?").join(",")})
+       AND (p.commissioned_on IS NULL OR CURDATE() > p.commissioned_on)
      GROUP BY d.plant_id`,
     open,
   );
@@ -236,13 +262,15 @@ async function todayReadingsMap(pool, plantIds) {
   const result = new Map(ids.map((id) => [id, 0]));
   if (!ids.length) return result;
   const [rows] = await pool.query(
-    `SELECT plant_id, ROUND(COALESCE(SUM(energy_kwh), 0), 2) AS energy
-     FROM readings
-     WHERE plant_id IN (${ids.map(() => "?").join(",")})
-       AND reading_date = CURDATE()
-       AND hour <= HOUR(NOW())
-       AND ${outsideMaintenance("plant_id", "reading_date")}
-     GROUP BY plant_id`,
+    `SELECT r.plant_id, ROUND(COALESCE(SUM(r.energy_kwh), 0), 2) AS energy
+     FROM readings r
+     JOIN plants p ON p.id = r.plant_id
+     WHERE r.plant_id IN (${ids.map(() => "?").join(",")})
+       AND r.reading_date = CURDATE()
+       AND r.hour <= HOUR(NOW())
+       AND ${readingAfterCommission("r.reading_date")}
+       AND ${outsideMaintenance("r.plant_id", "r.reading_date")}
+     GROUP BY r.plant_id`,
     ids,
   );
   for (const row of rows) result.set(Number(row.plant_id), Number(row.energy));
@@ -386,6 +414,13 @@ function dayWorkbook(report) {
 }
 
 async function loadDayTelemetry(pool, deviceId, date) {
+  const [devices] = await pool.query(
+    `SELECT d.plant_id, p.commissioned_on
+     FROM devices d JOIN plants p ON p.id = d.plant_id
+     WHERE d.id = ?`,
+    [deviceId],
+  );
+  if (!devices[0] || !generationOpen(devices[0].commissioned_on, date)) return [];
   const [rows] = await pool.query(
     `SELECT logged_at, power_kw, energy_kwh, dc_kw, r_v, s_v, t_v, r_a, s_a, t_a,
             frequency_hz, temp_c, channels
@@ -395,8 +430,6 @@ async function loadDayTelemetry(pool, deviceId, date) {
      ORDER BY logged_at`,
     [deviceId, `${date} 00:00:00`, date],
   );
-  const [devices] = await pool.query("SELECT plant_id FROM devices WHERE id = ?", [deviceId]);
-  if (!devices[0]) return rows;
   const windows = await maintenanceWindows(pool, devices[0].plant_id);
   if (!dateCovered(windows, date)) return rows;
   return rows.map((row) => quietGeneration({
@@ -406,8 +439,12 @@ async function loadDayTelemetry(pool, deviceId, date) {
 }
 
 async function plantSeries(pool, plantId, range, date) {
+  const commissioned = await plantCommissioned(pool, plantId);
   const open = outsideMaintenance("?", "reading_date");
+  const after = "(? IS NULL OR reading_date > ?)";
+  const afterParams = [commissioned || null, commissioned || null];
   if (range === "day") {
+    if (!generationOpen(commissioned, date)) return [];
     const windows = await maintenanceWindows(pool, plantId);
     if (dateCovered(windows, date)) return [];
     const [rows] = await pool.query(
@@ -447,9 +484,10 @@ async function plantSeries(pool, plantId, range, date) {
        FROM readings
        WHERE plant_id = ? AND reading_date >= ? AND reading_date < DATE_ADD(?, INTERVAL 1 MONTH)
          AND (reading_date < CURDATE() OR (reading_date = CURDATE() AND hour <= HOUR(NOW())))
+         AND ${after}
          AND ${open}
        GROUP BY reading_date ORDER BY reading_date`,
-      [plantId, start, start, plantId],
+      [plantId, start, start, ...afterParams, plantId],
     );
     const found = new Map(rows.map((row) => [Number(row.day), Number(row.value)]));
     if (date.slice(0, 7) === isoToday().slice(0, 7)) {
@@ -471,9 +509,10 @@ async function plantSeries(pool, plantId, range, date) {
       `SELECT MONTH(reading_date) AS month, ROUND(SUM(energy_kwh), 2) AS value
        FROM readings WHERE plant_id = ? AND YEAR(reading_date) = ?
          AND (reading_date < CURDATE() OR (reading_date = CURDATE() AND hour <= HOUR(NOW())))
+         AND ${after}
          AND ${outsideMaintenance("?", "reading_date")}
        GROUP BY MONTH(reading_date) ORDER BY month`,
-      [plantId, Number(date.slice(0, 4)), plantId],
+      [plantId, Number(date.slice(0, 4)), ...afterParams, plantId],
     );
     const found = new Map(rows.map((row) => [Number(row.month), Number(row.value)]));
     if (Number(date.slice(0, 4)) === new Date().getFullYear()) {
@@ -494,9 +533,10 @@ async function plantSeries(pool, plantId, range, date) {
     `SELECT YEAR(reading_date) AS year, ROUND(SUM(energy_kwh), 2) AS value
      FROM readings WHERE plant_id = ?
        AND (reading_date < CURDATE() OR (reading_date = CURDATE() AND hour <= HOUR(NOW())))
+       AND ${after}
        AND ${outsideMaintenance("?", "reading_date")}
      GROUP BY YEAR(reading_date) ORDER BY year`,
-    [plantId, plantId],
+    [plantId, ...afterParams, plantId],
   );
   const soFar = await generationSoFar(pool, [plantId]);
   const included = await todayReadingsMap(pool, [plantId]);
@@ -509,6 +549,7 @@ async function plantSeries(pool, plantId, range, date) {
 }
 
 async function plantDaywise(pool, plantId, from, to) {
+  const commissioned = await plantCommissioned(pool, plantId);
   const [rows] = await pool.query(
     `SELECT reading_date AS date,
             ROUND(SUM(energy_kwh), 2) AS energyKwh,
@@ -521,7 +562,7 @@ async function plantDaywise(pool, plantId, from, to) {
   const windows = await maintenanceWindows(pool, plantId);
   const soFar = await generationSoFar(pool, [plantId]);
   let running = 0;
-  const all = rows.map((row) => {
+  const all = rows.filter((row) => generationOpen(commissioned, row.date)).map((row) => {
     const covered = dateCovered(windows, row.date);
     const day = covered
       ? 0
@@ -665,7 +706,7 @@ app.get("/api/plants", requireAuth, wrap(async (req, res) => {
                 SELECT 1 FROM maintenance_logs m
                 WHERE m.plant_id = p.id AND CURDATE() BETWEEN m.from_date AND m.to_date
               ) THEN 0
-              WHEN (
+              WHEN (p.commissioned_on IS NULL OR CURDATE() > p.commissioned_on) AND (
                 SELECT COUNT(*) FROM telemetry t
                 JOIN devices d ON d.id = t.device_id
                 WHERE d.plant_id = p.id AND t.logged_at >= CURDATE() AND t.logged_at <= NOW()
@@ -681,9 +722,11 @@ app.get("/api/plants", requireAuth, wrap(async (req, res) => {
                 ) latest ON latest.device_id = t.device_id AND latest.logged_at = t.logged_at
                 WHERE d.plant_id = p.id
               )
-              ELSE COALESCE(p.sheet_today_kwh, 0)
+              WHEN p.commissioned_on IS NULL OR CURDATE() > p.commissioned_on THEN COALESCE(p.sheet_today_kwh, 0)
+              ELSE 0
             END AS today_kwh,
             (SELECT COUNT(*) FROM readings r WHERE r.plant_id = p.id AND r.reading_date = CURDATE() AND r.hour <= HOUR(NOW()) AND r.power_kw > 0.05
+               AND (p.commissioned_on IS NULL OR r.reading_date > p.commissioned_on)
                AND ${outsideMaintenance("p.id", "r.reading_date")}) AS sun_hours,
             (SELECT COUNT(*) FROM devices d
              WHERE d.plant_id = p.id
@@ -722,11 +765,14 @@ app.get("/api/plants/:id", requireAuth, wrap(async (req, res) => {
             (SELECT COUNT(*) FROM alerts a WHERE a.device_id = d.id AND a.status = 'open') AS open_alerts,
             (SELECT t.energy_kwh FROM telemetry t
              WHERE t.device_id = d.id AND t.logged_at >= CURDATE() AND t.logged_at <= NOW()
+               AND (p.commissioned_on IS NULL OR t.logged_at >= DATE_ADD(p.commissioned_on, INTERVAL 1 DAY))
              ORDER BY t.logged_at DESC LIMIT 1) AS today_kwh,
             (SELECT t.power_kw FROM telemetry t
              WHERE t.device_id = d.id AND t.logged_at <= NOW()
+               AND (p.commissioned_on IS NULL OR t.logged_at >= DATE_ADD(p.commissioned_on, INTERVAL 1 DAY))
              ORDER BY t.logged_at DESC LIMIT 1) AS live_kw
-     FROM devices d WHERE d.plant_id = ? ORDER BY d.device_code`,
+     FROM devices d JOIN plants p ON p.id = d.plant_id
+     WHERE d.plant_id = ? ORDER BY d.device_code`,
     [plant.id],
   );
   applyLivePower(devices);
@@ -747,8 +793,9 @@ app.get("/api/plants/:id", requireAuth, wrap(async (req, res) => {
             ROUND(COALESCE(SUM(CASE WHEN reading_date = ? THEN energy_kwh ELSE 0 END), 0), 2) AS dayKwh
      FROM readings WHERE plant_id = ?
        AND (reading_date < CURDATE() OR (reading_date = CURDATE() AND hour <= HOUR(NOW())))
+       AND (? IS NULL OR reading_date > ?)
        AND ${outsideMaintenance("?", "reading_date")}`,
-    [date, date, date, plant.id, plant.id],
+    [date, date, date, plant.id, dayText(plant.commissioned_on) || null, dayText(plant.commissioned_on) || null, plant.id],
   );
   const [live] = await pool.query(
     `SELECT ROUND(SUM(t.power_kw), 2) AS power_kw
@@ -774,6 +821,7 @@ app.get("/api/plants/:id", requireAuth, wrap(async (req, res) => {
     [plant.id],
   );
   const energy = totals[0];
+  const dayOpen = generationOpen(plant.commissioned_on, date);
   const soFar = await generationSoFar(pool, [plant.id]);
   const includedToday = await todayReadingsMap(pool, [plant.id]);
   const todayDelta = roundTo((soFar.get(Number(plant.id)) || 0) - (includedToday.get(Number(plant.id)) || 0), 2);
@@ -783,7 +831,14 @@ app.get("/api/plants/:id", requireAuth, wrap(async (req, res) => {
   const windows = await maintenanceWindows(pool, plant.id);
   const maintained = dateCovered(windows, date);
   const todayOff = dateCovered(windows, isoToday());
-  if (date !== isoToday()) {
+  if (!dayOpen) {
+    energy.dayKwh = 0;
+    for (const device of devices) {
+      device.today_kwh = 0;
+      device.active_kw = 0;
+      device.live_kw = 0;
+    }
+  } else if (date !== isoToday()) {
     if (maintained) {
       for (const device of devices) {
         device.today_kwh = 0;
@@ -821,7 +876,7 @@ app.get("/api/plants/:id", requireAuth, wrap(async (req, res) => {
       device.comm_label = "Standby";
     }
   }
-  if (maintained) {
+  if (maintained || !dayOpen) {
     energy.dayKwh = 0;
   } else if (date === isoToday()) {
     const throughNow = devices
@@ -845,14 +900,17 @@ app.get("/api/plants/:id", requireAuth, wrap(async (req, res) => {
   }
   const generation = await plantDaywise(pool, plant.id, from, to);
   const [yearRows] = await pool.query(
-    "SELECT DISTINCT YEAR(reading_date) AS year FROM readings WHERE plant_id = ? ORDER BY year DESC",
-    [plant.id],
+    `SELECT DISTINCT YEAR(reading_date) AS year FROM readings
+     WHERE plant_id = ? AND (? IS NULL OR reading_date > ?)
+     ORDER BY year DESC`,
+    [plant.id, dayText(plant.commissioned_on) || null, dayText(plant.commissioned_on) || null],
   );
   const [latestRows] = await pool.query(
     `SELECT MAX(reading_date) AS latest FROM readings
      WHERE plant_id = ?
-       AND (reading_date < CURDATE() OR (reading_date = CURDATE() AND hour <= HOUR(NOW())))`,
-    [plant.id],
+       AND (reading_date < CURDATE() OR (reading_date = CURDATE() AND hour <= HOUR(NOW())))
+       AND (? IS NULL OR reading_date > ?)`,
+    [plant.id, dayText(plant.commissioned_on) || null, dayText(plant.commissioned_on) || null],
   );
   if (req.user.role !== "admin") hideMaintenance(plant);
   const inverters = devices.filter((device) => !isGenerationHolder(device, plant.ucid));
@@ -878,7 +936,7 @@ app.get("/api/plants/:id", requireAuth, wrap(async (req, res) => {
       yearMwh: Number((Number(energy.yearKwh) / 1000).toFixed(2)),
       monthKwh: Number(energy.monthKwh),
       dayKwh: Number(energy.dayKwh),
-      activeKw: maintained ? 0 : (live[0]?.power_kw != null
+      activeKw: !dayOpen || maintained ? 0 : (live[0]?.power_kw != null
         ? Number(live[0].power_kw)
         : (date === isoToday()
           ? devices.reduce((sum, device) => sum + Number(device.active_kw || 0), 0)
@@ -1039,9 +1097,11 @@ app.get("/api/devices", requireAuth, wrap(async (req, res) => {
             (SELECT COUNT(*) FROM alerts a WHERE a.device_id = d.id AND a.status = 'open') AS open_alerts,
             (SELECT t.energy_kwh FROM telemetry t
              WHERE t.device_id = d.id AND t.logged_at >= CURDATE() AND t.logged_at <= NOW()
+               AND (p.commissioned_on IS NULL OR t.logged_at >= DATE_ADD(p.commissioned_on, INTERVAL 1 DAY))
              ORDER BY t.logged_at DESC LIMIT 1) AS today_kwh,
             (SELECT t.power_kw FROM telemetry t
              WHERE t.device_id = d.id AND t.logged_at <= NOW()
+               AND (p.commissioned_on IS NULL OR t.logged_at >= DATE_ADD(p.commissioned_on, INTERVAL 1 DAY))
              ORDER BY t.logged_at DESC LIMIT 1) AS live_kw,
             EXISTS (
               SELECT 1 FROM maintenance_logs m
@@ -1220,6 +1280,7 @@ app.get("/api/reports/generation", requireAuth, wrap(async (req, res) => {
      FROM plants p
      LEFT JOIN readings r ON r.plant_id = p.id AND r.reading_date BETWEEN ? AND ?
        AND (r.reading_date < CURDATE() OR (r.reading_date = CURDATE() AND r.hour <= HOUR(NOW())))
+       AND ${readingAfterCommission("r.reading_date")}
      WHERE ${whereSql(parts)}
      GROUP BY p.id, p.name, p.ucid, p.district, p.capacity_kw
      ORDER BY p.name`,
@@ -1308,8 +1369,8 @@ app.delete("/api/users/:id", requireAuth, requireAdmin, wrap(async (req, res) =>
 app.get("/api/import/template", requireAuth, requireAdmin, (_req, res) => {
   const file = workbook([
     DASHBOARD_COLUMNS,
-    ["78980000001", "SAMPLE HIGH SCHOOL", "Sample High School, Patna", "100000000001", "Patna", 10, "Online", 18.4, "1.40 MWh", 0, "2026-11-24 14:30"],
-    ["78980000002", "BLOCK OFFICE EXAMPLE", "Block Office, Gaya", "100000000002", "Gaya", 20, "Offline", 0, "860 kWh", 1, "2026-11-24 09:15"],
+    ["78980000001", "SAMPLE HIGH SCHOOL", "Sample High School, Patna", "100000000001", "Patna", 10, "Online", "2026-01-15", 18.4, "1.40 MWh", 0, "2026-11-24 14:30"],
+    ["78980000002", "BLOCK OFFICE EXAMPLE", "Block Office, Gaya", "100000000002", "Gaya", 20, "Offline", "2025-08-21", 0, "860 kWh", 1, "2026-11-24 09:15"],
   ]);
   res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
   res.setHeader("Content-Disposition", 'attachment; filename="site-wise-details.xlsx"');
@@ -1579,8 +1640,10 @@ app.post("/api/import/plants", requireAuth, requireAdmin, wrap(async (req, res) 
     if (req.body?.fileBase64) {
       const buffer = Buffer.from(String(req.body.fileBase64), "base64");
       const preview = readWorkbook(buffer);
-      const dashboard = preview.some((row) => row.some((cell) => /site name/i.test(String(cell))));
-      rows = dashboard ? parseDashboardWorkbook(buffer) : parseBeneficiaryWorkbook(buffer);
+      const header = preview.find((row) => row.some((cell) => /site name|usc|ucid|ben_details|beneficiary|commissioning/i.test(String(cell))));
+      const headerText = (header || []).map((cell) => String(cell).toLowerCase()).join(" ");
+      const beneficiary = /ben_details|beneficiary|date_inst|divice|inverter no/.test(headerText);
+      rows = beneficiary ? parseBeneficiaryWorkbook(buffer) : parseDashboardWorkbook(buffer);
     } else {
       rows = beneficiaryFromCsv(req.body?.csv);
     }
@@ -1614,36 +1677,62 @@ app.post("/api/import/plants", requireAuth, requireAdmin, wrap(async (req, res) 
     let updated = 0;
     const errors = [];
     for (const row of rows) {
-      const district = districtOf(row);
-      if (!row.name || !row.ucid || !district || !Number.isFinite(row.capacity) || row.capacity <= 0) {
-        const reason = !row.district
-          ? "the district cell is empty"
-          : !district
-            ? `district “${row.district}” is not a Bihar district`
-            : "UCID, site name, and capacity are required";
-        errors.push({ line: row.line, message: `Row ${row.line} (${row.name || "blank"}): ${reason}` });
+      if (!row.ucid) {
+        errors.push({ line: row.line, message: `Row ${row.line}: UCID is required` });
         continue;
       }
-      const sheet = [row.todayKwh, row.totalText || null, row.alerts == null ? null : Math.round(row.alerts), row.updated || null];
+      const district = row.district ? districtOf(row) : "";
+      if (row.district && !district) {
+        errors.push({ line: row.line, message: `Row ${row.line} (${row.ucid}): district “${row.district}” is not a Bihar district` });
+        continue;
+      }
+      if (row.capacityText && (!Number.isFinite(row.capacity) || row.capacity <= 0)) {
+        errors.push({ line: row.line, message: `Row ${row.line} (${row.ucid}): capacity must be a number of kW` });
+        continue;
+      }
+      if (row.commissionedText && !row.commissioned) {
+        errors.push({ line: row.line, message: `Row ${row.line} (${row.ucid}): commissioning date “${row.commissionedText}” is not a date` });
+        continue;
+      }
       const [existing] = await pool.query("SELECT id FROM plants WHERE ucid = ?", [row.ucid]);
       if (existing[0]) {
-        await pool.query(
-          `UPDATE plants SET
-             name = ?, district = ?, capacity_kw = ?, status = ?, source_kind = 'sheet',
-             location = ?, ca_number = ?,
-             sheet_today_kwh = ?, sheet_total_text = ?, sheet_alerts = ?, sheet_updated = ?
-           WHERE id = ?`,
-          [row.name, district, row.capacity, row.status, row.location || null, row.caNumber || null, ...sheet, existing[0].id],
-        );
+        const sets = ["source_kind = 'sheet'"];
+        const params = [];
+        const set = (column, value) => {
+          sets.push(`${column} = ?`);
+          params.push(value);
+        };
+        if (row.name) set("name", row.name);
+        if (district) set("district", district);
+        if (row.capacityText) set("capacity_kw", row.capacity);
+        if (row.status) set("status", row.status);
+        if (row.location) set("location", row.location);
+        if (row.caNumber) set("ca_number", row.caNumber);
+        if (row.commissioned) set("commissioned_on", row.commissioned);
+        if (row.todayKwh != null) set("sheet_today_kwh", row.todayKwh);
+        if (row.totalText) set("sheet_total_text", row.totalText);
+        if (row.alerts != null) set("sheet_alerts", Math.round(row.alerts));
+        if (row.updated) set("sheet_updated", row.updated);
+        if (sets.length === 1) {
+          errors.push({ line: row.line, message: `Row ${row.line} (${row.ucid}): enter a value in at least one column to update the site` });
+          continue;
+        }
+        await pool.query(`UPDATE plants SET ${sets.join(", ")} WHERE id = ?`, [...params, existing[0].id]);
         updated += 1;
+      } else if (!row.name || !district || !row.capacityText) {
+        errors.push({ line: row.line, message: `Row ${row.line} (${row.ucid}): a new site needs a site name, district, and capacity` });
       } else {
         await pool.query(
           `INSERT INTO plants (
              name, ucid, district, capacity_kw, status, inverter_count, source_kind,
-             location, ca_number,
+             location, ca_number, commissioned_on,
              sheet_today_kwh, sheet_total_text, sheet_alerts, sheet_updated
-           ) VALUES (?, ?, ?, ?, ?, 0, 'sheet', ?, ?, ?, ?, ?, ?)`,
-          [row.name, row.ucid, district, row.capacity, row.status, row.location || null, row.caNumber || null, ...sheet],
+           ) VALUES (?, ?, ?, ?, ?, 0, 'sheet', ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            row.name, row.ucid, district, row.capacity, row.status || "online",
+            row.location || null, row.caNumber || null, row.commissioned || null,
+            row.todayKwh, row.totalText || null, row.alerts == null ? null : Math.round(row.alerts), row.updated || null,
+          ],
         );
         created += 1;
       }
@@ -1668,38 +1757,59 @@ app.post("/api/import/plants", requireAuth, requireAdmin, wrap(async (req, res) 
   const errors = [];
 
   for (const row of rows) {
-    const district = districtOf(row);
-    if (!row.name || !row.ucid || !district || !Number.isFinite(row.capacity) || row.capacity <= 0) {
-      const reason = !row.district
-        ? "the district cell is empty"
-        : !district
-          ? `district “${row.district}” is not a Bihar district`
-          : "USC number, beneficiary, and capacity are required";
-      errors.push({ line: row.line, message: `Row ${row.line} (${row.name || "blank"}): ${reason}` });
+    const district = row.district ? districtOf(row) : "";
+    if (!row.ucid) {
+      errors.push({ line: row.line, message: `Row ${row.line}: UCID is required` });
+      continue;
+    }
+    if (row.district && !district) {
+      errors.push({ line: row.line, message: `Row ${row.line} (${row.ucid}): district “${row.district}” is not a Bihar district` });
+      continue;
+    }
+    if (row.capacity != null && !Number.isFinite(row.capacity)) {
+      errors.push({ line: row.line, message: `Row ${row.line} (${row.ucid}): capacity must be a number of kW` });
       continue;
     }
 
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
-      const values = [
-        row.name, district, row.capacity, row.installed || null, row.location || null, row.caNumber || null,
-        row.phase || null, row.panels || null, row.panelWatt || null, row.mppts || null, row.strings || null,
-        row.perString || null, row.maxDc || null, row.inverterLayout || null, row.output || null, row.state || null,
-      ];
       const [existing] = await connection.query("SELECT id FROM plants WHERE ucid = ?", [row.ucid]);
       let plantId = existing[0]?.id;
       if (plantId) {
-        await connection.query(
-          `UPDATE plants SET
-             name = ?, district = ?, capacity_kw = ?, commissioned_on = COALESCE(?, commissioned_on),
-             location = ?, ca_number = ?, phase_label = ?, panels_count = ?, panel_watt = ?, mppt_layout = ?,
-             string_count = ?, panels_per_string = ?, max_dc_voltage = ?, inverter_layout = ?, output_config = ?, state_name = ?,
-             source_kind = 'sheet'
-           WHERE id = ?`,
-          [...values, plantId],
-        );
+        const sets = ["source_kind = 'sheet'"];
+        const params = [];
+        const set = (column, value) => {
+          sets.push(`${column} = ?`);
+          params.push(value);
+        };
+        if (row.name) set("name", row.name);
+        if (district) set("district", district);
+        if (Number.isFinite(row.capacity) && row.capacity > 0) set("capacity_kw", row.capacity);
+        if (row.installed) set("commissioned_on", row.installed);
+        if (row.location) set("location", row.location);
+        if (row.caNumber) set("ca_number", row.caNumber);
+        if (row.phase) set("phase_label", row.phase);
+        if (row.panels) set("panels_count", row.panels);
+        if (row.panelWatt) set("panel_watt", row.panelWatt);
+        if (row.mppts) set("mppt_layout", row.mppts);
+        if (row.strings) set("string_count", row.strings);
+        if (row.perString) set("panels_per_string", row.perString);
+        if (row.maxDc) set("max_dc_voltage", row.maxDc);
+        if (row.inverterLayout) set("inverter_layout", row.inverterLayout);
+        if (row.output) set("output_config", row.output);
+        if (row.state) set("state_name", row.state);
+        if (sets.length === 1 && !row.deviceIds?.length && !row.loggers?.length) {
+          errors.push({ line: row.line, message: `Row ${row.line} (${row.ucid}): enter a value in at least one column to update the site` });
+          await connection.rollback();
+          continue;
+        }
+        await connection.query(`UPDATE plants SET ${sets.join(", ")} WHERE id = ?`, [...params, plantId]);
         updated += 1;
+      } else if (!row.name || !district || !(Number.isFinite(row.capacity) && row.capacity > 0)) {
+        errors.push({ line: row.line, message: `Row ${row.line} (${row.ucid}): a new site needs a beneficiary, district, and capacity` });
+        await connection.rollback();
+        continue;
       } else {
         const [result] = await connection.query(
           `INSERT INTO plants (
@@ -1707,12 +1817,22 @@ app.post("/api/import/plants", requireAuth, requireAdmin, wrap(async (req, res) 
              location, ca_number, phase_label, panels_count, panel_watt, mppt_layout,
              string_count, panels_per_string, max_dc_voltage, inverter_layout, output_config, state_name, source_kind
            ) VALUES (?, ?, ?, ?, 'online', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sheet')`,
-          [row.name, row.ucid, district, row.capacity, row.installed || null, ...values.slice(4)],
+          [
+            row.name, row.ucid, district, row.capacity, row.installed || null,
+            row.location || null, row.caNumber || null, row.phase || null, row.panels || null,
+            row.panelWatt || null, row.mppts || null, row.strings || null, row.perString || null,
+            row.maxDc || null, row.inverterLayout || null, row.output || null, row.state || null,
+          ],
         );
         plantId = result.insertId;
         created += 1;
       }
 
+      const touchDevices = !existing[0] || row.deviceIds?.length || row.loggers?.length || row.inverterLayout;
+      if (!touchDevices) {
+        await connection.commit();
+        continue;
+      }
       for (const device of devicePlan(row)) {
         const [deviceRows] = await connection.query("SELECT id FROM devices WHERE device_code = ?", [device.code]);
         let deviceId = deviceRows[0]?.id;
@@ -2581,19 +2701,25 @@ app.get("/api/devices/:id", requireAuth, wrap(async (req, res) => {
     "SELECT * FROM telemetry WHERE device_id = ? AND logged_at <= NOW() ORDER BY logged_at DESC LIMIT 1",
     [device.id],
   );
-  const [curve] = await pool.query(
+  const dayOpen = generationOpen(device.commissioned_on, date);
+  const [curve] = dayOpen ? await pool.query(
     `SELECT logged_at AS stamp, power_kw AS value, dc_kw AS secondary
      FROM telemetry
      WHERE device_id = ? AND logged_at >= ? AND logged_at < DATE_ADD(?, INTERVAL 1 DAY)
        AND logged_at <= NOW()
      ORDER BY logged_at`,
     [device.id, `${date} 00:00:00`, date],
-  );
+  ) : [[]];
   const [openRows] = await pool.query(
     "SELECT COUNT(*) AS total FROM alerts WHERE device_id = ? AND status = 'open'",
     [device.id],
   );
   const latest = latestRows[0] || null;
+  if (latest && !generationOpen(device.commissioned_on, latest.logged_at)) {
+    latest.power_kw = 0;
+    latest.energy_kwh = 0;
+    latest.dc_kw = 0;
+  }
   const windows = await maintenanceWindows(pool, device.plant_id);
   const maintained = dateCovered(windows, date);
   if (dateCovered(windows, isoToday())) {
@@ -2616,7 +2742,7 @@ app.get("/api/devices/:id", requireAuth, wrap(async (req, res) => {
     latest,
     onMaintenance: req.user.role === "admin" && maintained,
     openAlerts: Number(openRows[0].total || 0),
-    series: maintained ? [] : productionWindow(curve.map((row) => ({
+    series: maintained || !dayOpen ? [] : productionWindow(curve.map((row) => ({
       label: String(row.stamp).slice(11, 16),
       x: hourOf(row.stamp),
       value: Number(row.value),
@@ -2636,7 +2762,9 @@ app.get("/api/devices/:id/history", requireAuth, wrap(async (req, res) => {
   const monthEndDate = new Date(`${monthStart}T00:00:00`);
   monthEndDate.setMonth(monthEndDate.getMonth() + 1);
   const monthEnd = `${monthEndDate.getFullYear()}-${String(monthEndDate.getMonth() + 1).padStart(2, "0")}-${String(monthEndDate.getDate()).padStart(2, "0")}`;
-  const from = range === "week" ? shiftDate(date, -6) : range === "month" ? monthStart : range === "year" ? `${date.slice(0, 4)}-01-01` : date;
+  const start = dayText(device.commissioned_on);
+  let from = range === "week" ? shiftDate(date, -6) : range === "month" ? monthStart : range === "year" ? `${date.slice(0, 4)}-01-01` : date;
+  if (start && from <= start) from = shiftDate(start, 1);
   const to = range === "week" ? shiftDate(date, 1) : range === "month" ? monthEnd : range === "year" ? `${Number(date.slice(0, 4)) + 1}-01-01` : shiftDate(date, 1);
 
   const [rows] = await pool.query(
@@ -2831,6 +2959,7 @@ app.get("/api/reports/daywise", requireAuth, wrap(async (req, res) => {
      FROM plants p
      LEFT JOIN readings r ON r.plant_id = p.id AND r.reading_date BETWEEN ? AND ?
        AND (r.reading_date < CURDATE() OR (r.reading_date = CURDATE() AND r.hour <= HOUR(NOW())))
+       AND ${readingAfterCommission("r.reading_date")}
      WHERE ${whereSql(parts)}
      GROUP BY p.id, p.name, p.ucid, p.district, p.capacity_kw, r.reading_date
      ORDER BY p.name, r.reading_date`,

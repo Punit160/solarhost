@@ -5,7 +5,7 @@ import { Icon } from "../icons.jsx";
 import { Banner } from "../ui.jsx";
 
 const DAY_FIELDS = ["USC No", "Date", "Total energy", "06:00", "06:15", "…", "18:30"];
-const SITE_FIELDS = ["UCID", "Site Name", "Location", "CA number", "District", "Capacity", "Status", "Today KWh", "Total KWh/MWh", "Alerts", "Last Update"];
+const SITE_FIELDS = ["UCID", "Site Name", "Location", "CA number", "District", "Capacity", "Status", "Commissioning date", "Today KWh", "Total KWh/MWh", "Alerts", "Last Update"];
 const INVERTER_FIELDS = ["UCID", "Inverter serial", "Logger", "Capacity", "Date", "Total energy", "06:00–18:30", "PV kW or PV V/A", "DC power", "AC V R/Y/B", "AC I R/Y/B", "Frequency", "Power factor", "INV temp"];
 const KIND_LABEL = { sites: "Site details", generation: "Site generation", inverters: "Inverter generation" };
 
@@ -176,7 +176,7 @@ export default function Import() {
             <span className="import-ico csv"><Icon name="sites" size={20} /></span>
             <div>
               <h3>Site details</h3>
-              <p>One row is one site. A matching UCID is updated. A new UCID is added. Today energy on the directory uses this figure until generation is imported.</p>
+              <p>One row is one site. A matching UCID updates only the columns that have a value. Blank cells keep the current site. A new UCID needs a site name, district, and capacity.</p>
             </div>
             <em>.xlsx</em>
           </header>
@@ -186,7 +186,7 @@ export default function Import() {
           <label className={siteFile ? "dropzone has-file" : "dropzone"}>
             <Icon name="sites" size={22} />
             <strong>{siteFile ? siteFile.name : "Choose the site details workbook"}</strong>
-            <span>{siteFile ? "Ready to import" : "UCID, site name, district, and capacity are required"}</span>
+            <span>{siteFile ? "Ready to import" : "UCID matches an existing site and updates the filled columns"}</span>
             <input
               type="file"
               accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

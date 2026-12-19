@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, formatDay, formatNumber, queryString } from "../api.js";
+import { api, formatDay, formatNumber, formatSheetStamp, queryString } from "../api.js";
 import { useAuth } from "../auth.js";
 import { Icon } from "../icons.jsx";
 import { Banner, Empty, Pager, Stats, StatusPill } from "../ui.jsx";
@@ -154,7 +154,7 @@ export default function Plants() {
                   <td><StatusPill status={plant.status} /></td>
                   <td className="kwh">{formatNumber(plant.today_kwh, 2)} kWh</td>
                   <td>{plant.sheet_total_text || "—"}</td>
-                  <td>{plant.sheet_updated || "—"}</td>
+                  <td>{formatSheetStamp(plant.sheet_updated)}</td>
                   <td className="hrs">{formatNumber(plant.sun_hours, 1)} h</td>
                   <td>
                     <Link className={Number(plant.open_alerts) || Number(plant.sheet_alerts) ? "flag hot" : "flag clear"} to={`/alerts?plantId=${plant.id}`}>

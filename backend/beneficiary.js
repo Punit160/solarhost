@@ -91,8 +91,45 @@ function excelDate(value) {
   }
   const serial = Number(text);
   if (!Number.isFinite(serial) || serial < 20000 || serial > 80000) return "";
-  const date = new Date(Date.UTC(1899, 11, 30) + Math.round(serial) * 86400000);
-  return date.toISOString().slice(0, 10);
+  const whole = Math.floor(serial + 1e-6);
+  return new Date(Date.UTC(1899, 11, 30) + whole * 86400000).toISOString().slice(0, 10);
+}
+
+function portalDay(iso) {
+  const [year, month, day] = String(iso).slice(0, 10).split("-");
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  if (!year || !month || !day) return "";
+  return `${Number(day)} ${months[Number(month) - 1]} ${year}`;
+}
+
+function clockLabel(hour, minute) {
+  const suffix = hour >= 12 ? "pm" : "am";
+  const shown = hour % 12 || 12;
+  return `${shown}:${String(minute).padStart(2, "0")} ${suffix}`;
+}
+
+function sheetStamp(value) {
+  const text = String(value ?? "").trim();
+  if (!text) return "";
+  if (/^\d+(\.\d+)?$/.test(text)) {
+    const serial = Number(text);
+    if (serial >= 20000 && serial <= 80000) {
+      const whole = Math.floor(serial + 1e-6);
+      const fraction = Math.max(0, serial - whole);
+      const iso = new Date(Date.UTC(1899, 11, 30) + whole * 86400000).toISOString().slice(0, 10);
+      const minutes = Math.round(fraction * 24 * 60);
+      if (minutes <= 0) return portalDay(iso);
+      const hour = Math.floor(minutes / 60) % 24;
+      return `${portalDay(iso)}, ${clockLabel(hour, minutes % 60)}`;
+    }
+  }
+  const iso = text.match(/^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}):(\d{2}))?/);
+  if (iso) {
+    const day = portalDay(iso[1]);
+    if (!iso[2] || (iso[2] === "00" && iso[3] === "00")) return day;
+    return `${day}, ${clockLabel(Number(iso[2]), Number(iso[3]))}`;
+  }
+  return text;
 }
 
 function mpptCount(value) {
@@ -265,7 +302,7 @@ function parseDashboardWorkbook(buffer) {
       todayKwh: optionalNumber(cell(row, columns.today)),
       totalText: cell(row, columns.total),
       alerts: optionalNumber(cell(row, columns.alerts)),
-      updated: cell(row, columns.updated),
+      updated: sheetStamp(cell(row, columns.updated)),
       dashboard: true,
     };
   }).filter((row) => row.ucid || row.name);
@@ -278,4 +315,5 @@ export {
   districtOf,
   parseBeneficiaryWorkbook,
   parseDashboardWorkbook,
+  sheetStamp,
 };

@@ -110,7 +110,7 @@ function buildOptions(spec) {
         formatter: (value) => (bar
           ? value
           : spec.axis === "datetime"
-            ? new Date(value).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })
+            ? new Date(value).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })
             : clockLabel(value)),
       },
       y: {

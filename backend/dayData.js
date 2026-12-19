@@ -45,7 +45,8 @@ function parseDateCell(value) {
   }
   const serial = Number(text);
   if (!Number.isFinite(serial) || serial < 20000 || serial > 80000) return "";
-  return new Date(Date.UTC(1899, 11, 30) + Math.round(serial) * 86400000).toISOString().slice(0, 10);
+  const whole = Math.floor(serial + 1e-6);
+  return new Date(Date.UTC(1899, 11, 30) + whole * 86400000).toISOString().slice(0, 10);
 }
 
 function cellNumber(value) {

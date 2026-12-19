@@ -121,11 +121,35 @@ export function formatDay(value) {
   return `${day} ${months[Number(month) - 1]} ${year}`;
 }
 
+export function formatSheetStamp(value) {
+  const text = String(value ?? "").trim();
+  if (!text) return "—";
+  if (/^\d+(\.\d+)?$/.test(text)) {
+    const serial = Number(text);
+    if (serial >= 20000 && serial <= 80000) {
+      const whole = Math.floor(serial + 1e-6);
+      const fraction = Math.max(0, serial - whole);
+      const iso = new Date(Date.UTC(1899, 11, 30) + whole * 86400000).toISOString().slice(0, 10);
+      const day = formatDay(iso).replace(/^0/, "");
+      const minutes = Math.round(fraction * 24 * 60);
+      if (minutes <= 0) return day;
+      const hour = Math.floor(minutes / 60) % 24;
+      const suffix = hour >= 12 ? "pm" : "am";
+      const shown = hour % 12 || 12;
+      return `${day}, ${shown}:${String(minutes % 60).padStart(2, "0")} ${suffix}`;
+    }
+  }
+  return text;
+}
+
 export function formatWhen(value) {
   if (!value) return "—";
-  const date = new Date(String(value).replace(" ", "T"));
+  const text = String(value).trim();
+  const hasZone = /[zZ]|[+-]\d{2}:?\d{2}$/.test(text);
+  const date = new Date(hasZone ? text.replace(" ", "T") : `${text.replace(" ", "T")}+05:30`);
   if (Number.isNaN(date.getTime())) return formatDay(value);
   return date.toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
     day: "2-digit",
     month: "short",
     year: "numeric",

@@ -27,6 +27,24 @@ export async function getPool() {
   );
   await connection.end();
 
-  pool = mysql.createPool(dbConfig);
+  pool = mysql.createPool({ ...dbConfig, timezone: "+05:30" });
+  const seen = new WeakSet();
+  const open = pool.getConnection.bind(pool);
+  const withIndiaTime = async (connection) => {
+    if (!seen.has(connection)) {
+      await connection.query("SET time_zone = '+05:30'");
+      seen.add(connection);
+    }
+    return connection;
+  };
+  pool.getConnection = async () => withIndiaTime(await open());
+  pool.query = async (sql, values) => {
+    const connection = await pool.getConnection();
+    try {
+      return await connection.query(sql, values);
+    } finally {
+      connection.release();
+    }
+  };
   return pool;
 }

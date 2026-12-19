@@ -7,7 +7,7 @@ import { getPool } from "./db.js";
 import { DISTRICTS, canonicalDistrict } from "./districts.js";
 import { initDatabase } from "./initDb.js";
 import { co2Kg } from "./portalData.js";
-import { BENEFICIARY_COLUMNS, DASHBOARD_COLUMNS, devicePlan, districtOf, parseBeneficiaryWorkbook, parseDashboardWorkbook } from "./beneficiary.js";
+import { BENEFICIARY_COLUMNS, DASHBOARD_COLUMNS, devicePlan, districtOf, parseBeneficiaryWorkbook, parseDashboardWorkbook, sheetStamp } from "./beneficiary.js";
 import { INVERTER_COLUMNS, generationTimes, parseGenerationWorkbook, parseInverterWorkbook } from "./dayData.js";
 import { readWorkbook, workbook } from "./xlsx.js";
 import { publicUser, requireAdmin, requireAuth, scopeParts } from "./middleware.js";
@@ -102,11 +102,23 @@ function validDate(value) {
   return /^\d{4}-\d{2}-\d{2}$/.test(String(value || "")) ? String(value) : "";
 }
 
+function indiaNow(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const pick = (type) => Number(parts.find((part) => part.type === type)?.value);
+  return { year: pick("year"), month: pick("month"), day: pick("day"), hour: pick("hour"), minute: pick("minute") };
+}
+
 function isoToday() {
-  const date = new Date();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${date.getFullYear()}-${month}-${day}`;
+  const now = indiaNow();
+  return `${now.year}-${String(now.month).padStart(2, "0")}-${String(now.day).padStart(2, "0")}`;
 }
 
 function shiftDate(value, days) {
@@ -141,9 +153,7 @@ async function findDeviceForUser(pool, user, id) {
 function localMs(stamp) {
   const text = String(stamp).replace("T", " ").slice(0, 19);
   const [date, time = "00:00:00"] = text.split(" ");
-  const [year, month, day] = date.split("-").map(Number);
-  const [hour, minute] = time.split(":").map(Number);
-  return new Date(year, month - 1, day, hour || 0, minute || 0, 0).getTime();
+  return new Date(`${date}T${time}+05:30`).getTime();
 }
 
 function hourOf(stamp) {
@@ -304,11 +314,12 @@ function roundTo(value, digits) {
 }
 
 function reportStamp(date = new Date()) {
-  let hour = date.getHours();
+  const now = indiaNow(date);
+  let hour = now.hour;
   const suffix = hour >= 12 ? "PM" : "AM";
   hour = hour % 12 || 12;
-  const minute = String(date.getMinutes()).padStart(2, "0");
-  return `${date.getDate()} ${MONTHS[date.getMonth()]} ${date.getFullYear()} at ${hour}:${minute} ${suffix}`;
+  const minute = String(now.minute).padStart(2, "0");
+  return `${now.day} ${MONTHS[now.month - 1]} ${now.year} at ${hour}:${minute} ${suffix}`;
 }
 
 function prettyDate(iso) {
@@ -515,14 +526,13 @@ async function plantSeries(pool, plantId, range, date) {
       [plantId, Number(date.slice(0, 4)), ...afterParams, plantId],
     );
     const found = new Map(rows.map((row) => [Number(row.month), Number(row.value)]));
-    if (Number(date.slice(0, 4)) === new Date().getFullYear()) {
+    const now = indiaNow();
+    if (Number(date.slice(0, 4)) === now.year) {
       const soFar = await generationSoFar(pool, [plantId]);
       const included = await todayReadingsMap(pool, [plantId]);
-      const month = new Date().getMonth() + 1;
-      found.set(month, roundTo((found.get(month) || 0) + (soFar.get(Number(plantId)) || 0) - (included.get(Number(plantId)) || 0), 2));
+      found.set(now.month, roundTo((found.get(now.month) || 0) + (soFar.get(Number(plantId)) || 0) - (included.get(Number(plantId)) || 0), 2));
     }
-    const now = new Date();
-    const limit = Number(date.slice(0, 4)) === now.getFullYear() ? now.getMonth() + 1 : 12;
+    const limit = Number(date.slice(0, 4)) === now.year ? now.month : 12;
     return names.slice(0, limit).map((label, index) => ({
       label,
       key: String(index + 1).padStart(2, "0"),
@@ -544,7 +554,7 @@ async function plantSeries(pool, plantId, range, date) {
   return rows.map((row) => ({
     label: String(row.year),
     key: String(row.year),
-    value: roundTo(Number(row.value) + (Number(row.year) === new Date().getFullYear() ? delta : 0), 2),
+    value: roundTo(Number(row.value) + (Number(row.year) === indiaNow().year ? delta : 0), 2),
   }));
 }
 
@@ -738,8 +748,9 @@ app.get("/api/plants", requireAuth, wrap(async (req, res) => {
      LIMIT ? OFFSET ?`,
     [...params, pageSize, (page - 1) * pageSize],
   );
-  if (req.user.role !== "admin") {
-    for (const row of plants) hideMaintenance(row);
+  for (const row of plants) {
+    row.sheet_updated = sheetStamp(row.sheet_updated);
+    if (req.user.role !== "admin") hideMaintenance(row);
   }
   res.json({
     plants,

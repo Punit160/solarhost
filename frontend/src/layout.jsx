@@ -56,7 +56,7 @@ export default function Layout() {
             <strong>Sun Cloud Host</strong>
             <Icon name="pin" size={16} />
             <span>{place}</span>
-            <em className="asof">As of {clock.toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</em>
+            <em className="asof">As of {clock.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</em>
           </div>
           <div className="who">
             <span className="avatar">{user.fullName.slice(0, 1)}</span>
